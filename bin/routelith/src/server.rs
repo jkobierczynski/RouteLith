@@ -91,13 +91,18 @@ pub(crate) async fn serve(
     // An ICMP series needs an ICMP socket of its family; prefer-v6 can use
     // either. Other probes use ordinary sockets.
     // A trace is ICMP whatever the target's probe.
-    let traces = trace_plans(&cfg);
+    let traces = trace_plans(&cfg, &agent_names);
     let icmp = |p: &&SeriesPlan| matches!(p.probe, ProbeConfig::Icmp { .. });
     let icmp_families: Vec<Family> = local
         .iter()
         .filter(icmp)
         .map(|p| p.family)
-        .chain(traces.iter().map(|t| t.family))
+        .chain(
+            traces
+                .iter()
+                .filter(|t| t.vantage == cfg.server.vantage)
+                .map(|t| t.family),
+        )
         .collect();
     let prefer = icmp_families.contains(&Family::PreferV6);
     let mut usable = [true; 2];
@@ -193,10 +198,7 @@ pub(crate) async fn serve(
         return ExitCode::from(2);
     }
     // Traces: per TTL a hop series, and one series id for the raw sweeps.
-    let trace_keys: Vec<SeriesKey> = traces
-        .iter()
-        .flat_map(|t| t.keys(&cfg.server.vantage))
-        .collect();
+    let trace_keys: Vec<SeriesKey> = traces.iter().flat_map(TracePlan::keys).collect();
     let trace_ids = match writer.register(&trace_keys) {
         Ok(ids) => ids,
         Err(e) => {
@@ -206,6 +208,8 @@ pub(crate) async fn serve(
     };
     let mut trace_jobs = Vec::with_capacity(traces.len());
     let mut trace_infos = Vec::with_capacity(traces.len());
+    // Agents' traces (§21.9 P10), by agent.
+    let mut agent_traces: HashMap<String, Vec<rl_fed::pb::TraceAssignment>> = HashMap::new();
     let mut hop_steps = Vec::new();
     let mut ids_left = &trace_ids[..];
     for t in &traces {
@@ -213,7 +217,18 @@ pub(crate) async fn serve(
         ids_left = rest;
         let step_ms = u64::try_from(t.cfg.step.as_millis()).unwrap_or(u64::MAX);
         hop_steps.extend(mine[1..].iter().map(|&id| (id, step_ms)));
-        trace_infos.push(trace_info(t, &cfg.server.vantage, mine));
+        trace_infos.push(trace_info(t, mine));
+        if t.vantage != cfg.server.vantage {
+            let spec = rl_fed::assign::TraceSpec {
+                host: t.host.clone(),
+                family: t.family,
+                trace: t.cfg,
+            };
+            agent_traces.entry(t.vantage.clone()).or_default().push(
+                rl_fed::assign::trace_assignment(mine[0], &mine[1..], &t.target, &spec),
+            );
+            continue;
+        }
         trace_jobs.push(rl_sched::TraceJob {
             hop_series: mine[1..].to_vec(),
             raw_series: mine[0],
@@ -312,7 +327,11 @@ pub(crate) async fn serve(
                 env!("CARGO_PKG_VERSION"),
                 &cfg.server.vantage,
             );
-            opts.assignments = Arc::new(assignments(&plans[local_n..], &ids[local_n..]));
+            opts.assignments = Arc::new(assignments(
+                &plans[local_n..],
+                &ids[local_n..],
+                std::mem::take(&mut agent_traces),
+            ));
             opts.rounds = Some(agent_rounds_tx);
             opts.health = Some(spawn_health_writer(cfg.server.data_dir.clone()));
             match rl_fed::server::bind(opts).await {
@@ -570,9 +589,18 @@ pub(crate) async fn serve(
         cfg.server.data_dir.display()
     );
     if agents.is_some() && !agent_names.is_empty() {
+        let agent_traced = traces
+            .iter()
+            .filter(|t| t.vantage != cfg.server.vantage)
+            .count();
         eprintln!(
-            "routelith server: agents measure {} series: {}",
+            "routelith server: agents measure {} series{}: {}",
             agent_series,
+            match agent_traced {
+                0 => String::new(),
+                1 => " and trace 1 path".to_string(),
+                n => format!(" and trace {n} paths"),
+            },
             agent_names.join(", ")
         );
     }
@@ -823,8 +851,13 @@ fn agent_vantages(cfg: &Config) -> Result<Vec<String>, String> {
     Ok(names.into_iter().collect())
 }
 
-/// What each agent measures, from its plans and their series ids.
-fn assignments(plans: &[SeriesPlan], ids: &[u64]) -> rl_fed::assign::Assignments {
+/// What each agent measures, from its plans and their series ids, and
+/// what it traces.
+fn assignments(
+    plans: &[SeriesPlan],
+    ids: &[u64],
+    mut traces: HashMap<String, Vec<rl_fed::pb::TraceAssignment>>,
+) -> rl_fed::assign::Assignments {
     let mut by_agent: HashMap<&str, Vec<rl_fed::pb::Assignment>> = HashMap::new();
     for (p, &id) in plans.iter().zip(ids) {
         let spec = rl_fed::assign::Spec {
@@ -840,7 +873,12 @@ fn assignments(plans: &[SeriesPlan], ids: &[u64]) -> rl_fed::assign::Assignments
     }
     let mut out = rl_fed::assign::Assignments::default();
     for (agent, list) in by_agent {
-        out.insert(agent, list);
+        let t = traces.remove(agent).unwrap_or_default();
+        out.insert_with_traces(agent, list, t);
+    }
+    // An agent may trace a target it does not otherwise measure.
+    for (agent, t) in traces {
+        out.insert_with_traces(&agent, Vec::new(), t);
     }
     out
 }
@@ -875,9 +913,11 @@ struct Store {
     hops: std::collections::HashSet<u64>,
 }
 
-/// One target and family to trace from this vantage.
+/// One target and family to trace from one vantage.
 #[derive(Debug, Clone, PartialEq)]
 struct TracePlan {
+    /// This server's vantage, or an agent's.
+    vantage: String,
     target: String,
     group: String,
     host: String,
@@ -888,7 +928,8 @@ struct TracePlan {
 impl TracePlan {
     /// The raw sweeps' series (`<target>#`), then the hop series
     /// (`<target>#<ttl>`, §21.9 P6) for TTL 1 to `max_ttl`.
-    fn keys(&self, vantage: &str) -> Vec<SeriesKey> {
+    fn keys(&self) -> Vec<SeriesKey> {
+        let vantage = &self.vantage;
         let family = self.family.as_str();
         std::iter::once(SeriesKey::new(
             vantage,
@@ -903,13 +944,15 @@ impl TracePlan {
     }
 }
 
-/// The continuous traces of this vantage's targets, a `both` target once
-/// per family. `on_alert` traces start with alerts (a later step).
-fn trace_plans(cfg: &Config) -> Vec<TracePlan> {
+/// The continuous traces, a `both` target once per family: this vantage's
+/// first (its budget is checked with the configuration), then each
+/// agent's (§21.9 P10), whose targets past `max_trace_targets` are not
+/// traced. `on_alert` traces start with alerts (a later step).
+fn trace_plans(cfg: &Config, agents: &[String]) -> Vec<TracePlan> {
     let mut out = Vec::new();
-    for t in &cfg.targets {
+    let mut add = |vantage: &str, t: &config::TargetConfig| {
         let Some(tc) = t.trace.filter(|c| c.mode == config::TraceMode::Continuous) else {
-            continue;
+            return;
         };
         let families: &[Family] = match t.family {
             Family::Both => &[Family::V4, Family::V6],
@@ -919,12 +962,39 @@ fn trace_plans(cfg: &Config) -> Vec<TracePlan> {
         };
         for &family in families {
             out.push(TracePlan {
+                vantage: vantage.to_string(),
                 target: t.id.clone(),
                 group: t.group.clone(),
                 host: t.host.clone(),
                 family,
                 cfg: tc,
             });
+        }
+    };
+    for t in &cfg.targets {
+        add(&cfg.server.vantage, t);
+    }
+    for agent in agents {
+        let mut traced = 0u32;
+        for t in cfg
+            .agent_targets
+            .iter()
+            .filter(|t| t.measured_by(agent, &cfg.server.vantage))
+            .filter(|t| {
+                t.trace
+                    .is_some_and(|c| c.mode == config::TraceMode::Continuous)
+            })
+        {
+            if traced >= cfg.server.max_trace_targets {
+                eprintln!(
+                    "routelith server: warning: agent {agent}: target {:?} is not traced, \
+                     over max_trace_targets = {}",
+                    t.id, cfg.server.max_trace_targets
+                );
+                continue;
+            }
+            traced += 1;
+            add(agent, t);
         }
     }
     out
@@ -971,11 +1041,11 @@ async fn refresh_asn_db(enricher: Arc<rl_path::enrich::Enricher>, mut stop: watc
 
 /// What the path API shows of a trace; `ids` are its raw series, then
 /// its hop series.
-fn trace_info(t: &TracePlan, vantage: &str, ids: &[u64]) -> rl_web::TraceInfo {
+fn trace_info(t: &TracePlan, ids: &[u64]) -> rl_web::TraceInfo {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-    let keys = t.keys(vantage);
+    let keys = t.keys();
     rl_web::TraceInfo {
-        vantage: vantage.to_string(),
+        vantage: t.vantage.clone(),
         target: t.target.clone(),
         group: t.group.clone(),
         host: t.host.clone(),
@@ -1209,6 +1279,28 @@ async fn feed_agent_rounds(
         let tx = tx.clone();
         let result = tokio::task::spawn_blocking(move || {
             for r in &batch.rounds {
+                // A trace's sweep (§21.9 P10), for the raw tier and the
+                // path versions.
+                if r.sweep.is_some() {
+                    let input = match rl_fed::assign::sweep_from_wire(r) {
+                        Ok(record) => Input::Sweep {
+                            series: r.series_id,
+                            record,
+                        },
+                        Err(e) => {
+                            eprintln!(
+                                "routelith server: agent {}: trace {}: invalid sweep: {e}",
+                                batch.agent, r.series_id
+                            );
+                            continue;
+                        }
+                    };
+                    if tx.send(input).is_err() {
+                        let _ = batch.done.send(Err("the store has stopped".to_string()));
+                        return;
+                    }
+                    continue;
+                }
                 let round = match rl_fed::assign::from_wire(r) {
                     Ok(round) => round,
                     Err(e) => {
@@ -1854,13 +1946,9 @@ mod tests {
                    trace = \"continuous\"\n  max_ttl = 3\n  [[group.target]]\n  name = \"db\"\n  \
                    host = \"192.0.2.9\"\n";
         let cfg = config::parse(src).config.unwrap();
-        let plans = trace_plans(&cfg);
+        let plans = trace_plans(&cfg, &[]);
         assert_eq!(plans.len(), 2, "one per family, none for db");
-        let names: Vec<String> = plans[1]
-            .keys("local")
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let names: Vec<String> = plans[1].keys().iter().map(ToString::to_string).collect();
         assert_eq!(
             names,
             [
@@ -2045,10 +2133,55 @@ mod tests {
             ]
         );
         let ids: Vec<u64> = (1..=8).collect();
-        let a = assignments(&plans[3..], &ids[3..]);
+        let a = assignments(&plans[3..], &ids[3..], HashMap::new());
         assert!(a.owns("genk", 4) && a.owns("genk", 6) && !a.owns("genk", 7));
         assert!(a.owns("gent", 7) && !a.owns("gent", 1));
         assert_eq!(a.snapshot("genk").assignments.len(), 3);
+    }
+
+    /// §21.9 P10: an agent traces the traced targets it measures, up to
+    /// max_trace_targets, under series of its own vantage.
+    #[test]
+    fn agents_trace_their_targets_within_the_budget() {
+        let src = "[server]\ndata_dir = \"/x\"\nvantage = \"home\"\nlisten_agents = \"127.0.0.1:0\"\n\
+                   max_trace_targets = 2\n\
+                   [[group]]\nname = \"g\"\nvantages = [\"home\", \"genk\"]\n\
+                   [[group.target]]\nname = \"a\"\nhost = \"h\"\ntrace = \"continuous\"\nmax_ttl = 2\n\
+                   [[group.target]]\nname = \"b\"\nhost = \"h\"\n\
+                   [[group]]\nname = \"far\"\nvantages = [\"genk\"]\n\
+                   [[group.target]]\nname = \"c\"\nhost = \"h\"\ntrace = \"continuous\"\n\
+                   [[group.target]]\nname = \"d\"\nhost = \"h\"\ntrace = \"continuous\"\n";
+        let cfg = config::parse(src).config.expect("valid config");
+        let plans = trace_plans(&cfg, &["genk".to_string()]);
+        let got: Vec<String> = plans
+            .iter()
+            .map(|p| format!("{}/{}", p.vantage, p.target))
+            .collect();
+        // d is over genk's budget of two.
+        assert_eq!(got, ["home/a", "genk/a", "genk/c"]);
+        let keys: Vec<String> = plans[1].keys().iter().map(ToString::to_string).collect();
+        assert_eq!(keys, ["genk/a#/v4", "genk/a#1/v4", "genk/a#2/v4"]);
+        let spec = rl_fed::assign::TraceSpec {
+            host: "h".into(),
+            family: Family::V4,
+            trace: plans[1].cfg,
+        };
+        let mut traces = HashMap::new();
+        traces.insert(
+            "genk".to_string(),
+            vec![rl_fed::assign::trace_assignment(10, &[11, 12], "a", &spec)],
+        );
+        let a = assignments(&[], &[], traces);
+        // The raw series and the hop series are the agent's to send.
+        assert!(a.owns("genk", 10) && a.owns("genk", 11) && a.owns("genk", 12));
+        assert!(!a.owns("genk", 13));
+        let caps: Vec<String> = ["icmp4", "trace"].map(String::from).to_vec();
+        let (snap, refused) = a.snapshot_for("genk", &caps);
+        assert_eq!((snap.traces.len(), refused.len()), (1, 0));
+        // An agent that does not say it traces gets no trace.
+        let (snap, refused) = a.snapshot_for("genk", &["icmp4".to_string()]);
+        assert!(snap.traces.is_empty());
+        assert_eq!(refused[0].0, 10);
     }
 
     #[test]

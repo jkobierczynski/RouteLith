@@ -8,8 +8,9 @@ shipped as one self-contained binary.
 **Status:** pre-alpha. M0 (ICMP, scheduler, store, SVG smoke graphs) and M1
 (TCP/DNS/HTTP, rollups, web UI, services), M2 (alerts, outputs, reports)
 and M3 (agents) are done; M3.5 (path monitoring) has started with
-`routelith trace --report`, an unprivileged hop-by-hop trace, and
-continuous traces from the server (below). `routelith
+`routelith trace --report`, an unprivileged hop-by-hop trace,
+continuous traces from the server and from agents, and a path view
+(below). `routelith
 check icmp`, `check tcp`, `check dns` and
 `check http` work on Linux and Windows, and `routelith server` measures all
 four kinds of target. The server also answers HTTP on `127.0.0.1:8080`
@@ -175,7 +176,7 @@ a series of its own named `<target>#<ttl>` (`routelith ctl render --target
 'web#3'` draws hop 3), and every sweep is kept for `trace_raw_days` (7) in
 `series/<id>/trace/`. `routelith ctl report path -c routelith.toml --target
 web --last 10m` prints the hops (loss, RTT and responders) from the store,
-`--json` for scripts. At most `max_trace_targets` (50) targets are traced;
+`--json` for scripts, `--vantage <agent>` for an agent's trace. At most `max_trace_targets` (50) targets are traced;
 the rest are refused with a warning, and traces count against `max_pps`.
 
 In the web UI, a traced target's page links to its path view
@@ -227,8 +228,7 @@ hold = "10m"             # clears once the new path held this long (1m to 24h)
 destination over the last 20 sweeps, 0 for none) per trace;
 `prometheus_hops = true` in `[server]` adds each hop's
 `routelith_path_hop_loss_ratio` and `routelith_path_hop_rtt_seconds` with a
-`ttl` label. The path view, agent traces and `trace = "on_alert"` come in
-later steps.
+`ttl` label. `trace = "on_alert"` comes in a later step.
 
 History from SmokePing comes over with `routelith ctl import smokeping`,
 with the server stopped. It reads `rrdtool dump` XML, so the RRD files can
@@ -349,6 +349,19 @@ and what it can measure, its clock offset, its spool size and backlog,
 and rounds it lost. An agent that cannot send ICMP (no permission) or
 does not know a probe type says so when it connects; the server leaves
 those series out for it and lists them, with why, under `refused`.
+
+Agents trace too: a traced target in a group an agent measures is traced
+from the agent as well, and its path view, path versions, route-change
+events and hop series appear under the agent's name (`?vantage=<agent>`
+in the path API). The server sends the trace with the agent's other
+assignments; the agent sends each sweep, and every `trace_step` a round
+per hop, through its spool like any other round, so an outage loses no
+sweeps. `max_trace_targets` counts per vantage. An agent traces only
+when it may send ICMP (it then lists `trace` among what it can measure)
+and only what its `allow` list lets it (`icmp` and the target's address),
+at most 50 paths and within its `max_pps`; the rest are refused, with
+why, like any series. Agents older than the server do not trace: the
+server leaves their traces out and lists them as refused.
 Every 30 seconds the server measures the agent's clock against its own,
 NTP-style; an agent more than 100 ms off is flagged, as its timestamps
 are then off by as much. Agents send a health snapshot (CPU, memory,

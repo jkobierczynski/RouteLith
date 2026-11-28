@@ -112,7 +112,9 @@ pub enum AgentEvent {
     Configured {
         name: String,
         series: usize,
-        /// Series it will not measure, with why.
+        /// Paths it traces (§21.9 P10).
+        traces: usize,
+        /// Series (and traces, by raw series) it will not measure, with why.
         refused: Vec<(u64, String)>,
     },
     /// Rounds an agent sent that could not be taken (counted per batch).
@@ -194,9 +196,15 @@ impl std::fmt::Display for AgentEvent {
             AgentEvent::Configured {
                 name,
                 series,
+                traces,
                 refused,
             } => {
                 write!(f, "agent {name} measures {series} series")?;
+                match traces {
+                    0 => {}
+                    1 => write!(f, " and traces 1 path")?,
+                    n => write!(f, " and traces {n} paths")?,
+                }
                 for (id, why) in refused {
                     write!(f, "; refused series {id}: {why}")?;
                 }
@@ -587,6 +595,10 @@ impl Agent for Svc {
             .assignments
             .snapshot_for(&rec.name, &hello.capabilities);
         let assigned = snapshot.assignments.len();
+        // Refusals name a trace by its raw series (§21.9 P10).
+        let trace_ids: std::collections::HashSet<u64> =
+            snapshot.traces.iter().map(|t| t.raw_series).collect();
+        let traced = snapshot.traces.len();
         out.send(Ok(ServerMessage {
             msg: Some(pb::server_message::Msg::Config(snapshot)),
         }))
@@ -663,13 +675,16 @@ impl Agent for Svc {
                             }
                         }
                         Ok(Some(AgentMessage { msg: Some(pb::agent_message::Msg::Applied(a)) })) => {
-                            let series = assigned.saturating_sub(a.refused.len());
+                            let traces_refused = a.refused.iter().filter(|r| trace_ids.contains(&r.series_id)).count();
+                            let series = assigned.saturating_sub(a.refused.len() - traces_refused);
+                            let traces = traced.saturating_sub(traces_refused);
                             let mut refused = server_refused.clone();
                             refused.extend(a.refused.into_iter().map(|r| (r.series_id, r.reason)));
                             board.refused(&name, refused.clone());
                             let _ = events.try_send(AgentEvent::Configured {
                                 name: name.clone(),
                                 series,
+                                traces,
                                 refused,
                             });
                         }

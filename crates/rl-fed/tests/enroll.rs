@@ -363,6 +363,163 @@ async fn an_agent_gets_its_assignments_and_its_rounds_are_acknowledged() {
     }
 }
 
+fn trace_spec() -> rl_fed::assign::TraceSpec {
+    rl_fed::assign::TraceSpec {
+        host: "192.0.2.9".into(),
+        family: rl_core::config::Family::V4,
+        trace: rl_core::config::TraceConfig {
+            mode: rl_core::config::TraceMode::Continuous,
+            interval: Duration::from_millis(2500),
+            max_ttl: 3,
+            step: Duration::from_secs(60),
+            hold: Duration::from_secs(600),
+        },
+    }
+}
+
+#[tokio::test]
+async fn an_agent_gets_its_traces_and_its_sweeps_are_acknowledged() {
+    use rl_fed::pb::{agent_message, server_message};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let mut lab = lab_with(|o| {
+        let mut a = rl_fed::assign::Assignments::default();
+        a.insert_with_traces(
+            "edge",
+            Vec::new(),
+            vec![rl_fed::assign::trace_assignment(
+                10,
+                &[11, 12, 13],
+                "gw",
+                &trace_spec(),
+            )],
+        );
+        o.assignments = std::sync::Arc::new(a);
+        o.rounds = Some(tx);
+    })
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    client::enroll(&lab.addr, &lab.token("edge"), d.path(), "1")
+        .await
+        .unwrap();
+    let id = Identity::load(d.path()).unwrap();
+    let intro = Intro {
+        capabilities: vec!["icmp4".into(), "trace".into()],
+        ..Intro::default()
+    };
+    let mut s = client::connect(&lab.addr, &id, "1", intro).await.unwrap();
+
+    let msg = s.inbound.message().await.unwrap().unwrap();
+    let Some(server_message::Msg::Config(snap)) = msg.msg else {
+        panic!("{msg:?}")
+    };
+    assert!(snap.assignments.is_empty());
+    assert_eq!(snap.traces.len(), 1);
+    assert_eq!(snap.traces[0].hop_series, vec![11, 12, 13]);
+    assert_eq!(
+        rl_fed::assign::trace_spec(&snap.traces[0]).unwrap(),
+        trace_spec()
+    );
+    s.outbound
+        .send(rl_fed::pb::AgentMessage {
+            msg: Some(agent_message::Msg::Applied(rl_fed::pb::ConfigApplied {
+                version: snap.version.clone(),
+                refused: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+
+    // A sweep of the trace, then a round of its first hop series.
+    let record = rl_store::trace::TraceRecord {
+        ts_ms: 1_800_000_000_000,
+        timing: None,
+        hops: vec![
+            rl_store::trace::TraceHop::TimeExceeded {
+                from: "198.51.100.1".parse().unwrap(),
+                rtt_us: 900,
+            },
+            rl_store::trace::TraceHop::Lost,
+            rl_store::trace::TraceHop::Reply {
+                from: "192.0.2.9".parse().unwrap(),
+                rtt_us: 5000,
+            },
+        ],
+    };
+    let mut sweep = rl_fed::assign::sweep_to_wire(10, &record);
+    sweep.seq = 1;
+    s.outbound
+        .send(rl_fed::pb::AgentMessage {
+            msg: Some(agent_message::Msg::Results(rl_fed::pb::ResultBatch {
+                rounds: vec![sweep, round(2, 11)],
+            })),
+        })
+        .await
+        .unwrap();
+    let batch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.agent, "edge");
+    assert_eq!(batch.rounds.len(), 2);
+    assert_eq!(
+        rl_fed::assign::sweep_from_wire(&batch.rounds[0]).unwrap(),
+        record
+    );
+    assert_eq!(batch.rounds[1].series_id, 11);
+    batch.done.send(Ok(())).unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(5), s.inbound.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        msg.msg,
+        Some(server_message::Msg::Ack(rl_fed::pb::Ack { up_to_seq: 2 }))
+    );
+    loop {
+        if let AgentEvent::Configured { series, traces, .. } = lab.next_event().await {
+            assert_eq!((series, traces), (0, 1));
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_does_not_trace_gets_no_traces() {
+    use rl_fed::pb::server_message;
+    let lab = lab_with(|o| {
+        let mut a = rl_fed::assign::Assignments::default();
+        a.insert_with_traces(
+            "old",
+            vec![rl_fed::assign::assignment(5, "web", &spec())],
+            vec![rl_fed::assign::trace_assignment(
+                10,
+                &[11, 12, 13],
+                "gw",
+                &trace_spec(),
+            )],
+        );
+        o.assignments = std::sync::Arc::new(a);
+    })
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    client::enroll(&lab.addr, &lab.token("old"), d.path(), "1")
+        .await
+        .unwrap();
+    let id = Identity::load(d.path()).unwrap();
+    let intro = Intro {
+        capabilities: vec!["icmp4".into(), "tcp".into()],
+        ..Intro::default()
+    };
+    let mut s = client::connect(&lab.addr, &id, "1", intro).await.unwrap();
+    let msg = s.inbound.message().await.unwrap().unwrap();
+    let Some(server_message::Msg::Config(snap)) = msg.msg else {
+        panic!("{msg:?}")
+    };
+    assert_eq!(snap.assignments.len(), 1);
+    assert!(snap.traces.is_empty());
+}
+
 #[tokio::test]
 async fn an_agent_with_nothing_assigned_gets_an_empty_snapshot() {
     let lab = lab().await;

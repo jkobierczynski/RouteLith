@@ -680,10 +680,13 @@
     // Revocation asks once more in its row; keep that row as it is
     // while it does.
     let confirming = null;
+    // Traces by raw series, to name a refused trace (§21.9 P10).
+    let traces = new Map();
 
     async function refresh() {
-      const d = await getJson("/api/v1/agents");
+      const [d, p] = await Promise.all([getJson("/api/v1/agents"), getJson("/api/v1/paths").catch(() => ({ paths: [] }))]);
       if (gen !== generation) return;
+      traces = new Map(p.paths.map((t) => [t.raw_series, t]));
       const now = Date.now();
       const byId = new Map(series.map((s) => [s.id, s]));
       const counts = new Map();
@@ -735,6 +738,11 @@
                 el("strong", { text: "Not measured by " + a.name + ": " }),
                 ...a.refused.flatMap((r, i) => {
                   const s = byId.get(r.series);
+                  const t = traces.get(r.series);
+                  if (!s && t) {
+                    const what = "the path to " + t.target + " (" + t.family + ")";
+                    return [i ? "; " : "", el("a", { href: pathHref(t.target, { vantage: t.vantage, family: t.family }), text: what }), " — " + r.reason];
+                  }
                   const what = s ? s.target + " (" + s.family + ")" : "series " + r.series;
                   return [i ? "; " : "", s ? el("a", { href: targetHref(s.target), text: what }) : what, " — " + r.reason];
                 })
