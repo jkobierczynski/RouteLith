@@ -103,7 +103,9 @@ try {
   check(await page.locator(".pins-list").count() === 0, "no pinned captures yet");
 
   await page.click(".trace-run button");
-  await page.waitForFunction(() => /Tracing since .* for trace now, until/.test(document.querySelector(".trace-run")?.textContent));
+  // Polled from here: an in-page predicate would be evaluated as a string,
+  // which the page's CSP refuses in some Playwright versions.
+  await waitFor(async () => /Tracing since .* for trace now, until/.test(await page.textContent(".trace-run")), "the trace to run");
   check(true, "Trace now starts the trace for ten minutes");
   check((await page.textContent(".trace-run button")) === "Trace 10 more minutes", "the button now extends it");
   await page.waitForSelector(".pins-list li");
