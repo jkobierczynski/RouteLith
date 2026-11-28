@@ -19,6 +19,7 @@ rl-store.workspace = true
 rl-probe.workspace = true
 rl-sys.workspace = true
 serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

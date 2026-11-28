@@ -1,7 +1,8 @@
 //! `/api/v1/paths`: traced targets and their hop tables (architecture doc
 //! §21.9 P14), with names, AS numbers and address classes (P9).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Json;
@@ -12,7 +13,9 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::api::RangeQuery;
+use crate::metrics::MetricsWriter;
 use crate::{AppState, TraceInfo, error};
+use rl_path::version::{HopHealth, PathVersion};
 
 /// Window of the hop table unless `from` or `range` is given.
 const DEFAULT_WINDOW_MS: i64 = 10 * 60_000;
@@ -69,6 +72,34 @@ pub(crate) struct PathQuery {
     range: Option<String>,
 }
 
+/// The trace of `target` from `vantage` (default this server's) and
+/// `family` (default the only one, else v4).
+#[allow(clippy::result_large_err)] // the error is the response itself
+fn find(
+    s: &AppState,
+    target: &str,
+    vantage: Option<&str>,
+    family: Option<&str>,
+) -> Result<TraceInfo, Response> {
+    let vantage = vantage.unwrap_or(&s.vantage);
+    let mine: Vec<&TraceInfo> = s
+        .traces
+        .iter()
+        .filter(|t| t.target == target && t.vantage == vantage)
+        .collect();
+    let trace = match (family, mine.as_slice()) {
+        (Some(f), _) => mine.iter().find(|t| t.family == f).copied(),
+        (None, [only]) => Some(*only),
+        (None, _) => mine.iter().find(|t| t.family == "v4").copied(),
+    };
+    trace.cloned().ok_or_else(|| {
+        error(
+            StatusCode::NOT_FOUND,
+            format!("no trace of {target:?} from vantage {vantage:?}"),
+        )
+    })
+}
+
 /// `GET /api/v1/paths/{target}`: the hop table over a window (default the
 /// last ten minutes).
 pub(crate) async fn path(
@@ -81,22 +112,9 @@ pub(crate) async fn path(
         (Err(e), _) => return error(StatusCode::NOT_FOUND, e.body_text()),
         (_, Err(e)) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
-    let vantage = q.vantage.as_deref().unwrap_or(&s.vantage);
-    let mine: Vec<&TraceInfo> = s
-        .traces
-        .iter()
-        .filter(|t| t.target == target && t.vantage == vantage)
-        .collect();
-    let trace = match (q.family.as_deref(), mine.as_slice()) {
-        (Some(f), _) => mine.iter().find(|t| t.family == f).copied(),
-        (None, [only]) => Some(*only),
-        (None, _) => mine.iter().find(|t| t.family == "v4").copied(),
-    };
-    let Some(trace) = trace.cloned() else {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!("no trace of {target:?} from vantage {vantage:?}"),
-        );
+    let trace = match find(&s, &target, q.vantage.as_deref(), q.family.as_deref()) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let from = match (q.from, &q.range) {
         (None, None) => Some(q.to.unwrap_or_else(crate::api::now_ms) - DEFAULT_WINDOW_MS),
@@ -133,4 +151,211 @@ pub(crate) async fn path(
         "hops": report.hops,
     }))
     .into_response()
+}
+
+/// A trace's current path and recent hop health, by raw series id.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PathStatus {
+    pub current: Option<PathVersion>,
+    /// New versions since the server started.
+    pub changes: u64,
+    /// Lowest TTL from which loss reaches the destination; 0 for none.
+    pub first_loss_hop: u8,
+    pub hops: Vec<HopHealth>,
+    /// AS numbers of the current path, in order.
+    pub as_path: Vec<u32>,
+}
+
+/// What the server knows of each trace's path now.
+#[derive(Debug, Default)]
+pub struct PathBoard(Mutex<HashMap<u64, PathStatus>>);
+
+impl PathBoard {
+    pub fn set(&self, raw_series: u64, status: PathStatus) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(raw_series, status);
+    }
+
+    pub fn get(&self, raw_series: u64) -> Option<PathStatus> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&raw_series)
+            .cloned()
+    }
+}
+
+#[derive(Serialize)]
+struct VersionJson<'a> {
+    #[serde(flatten)]
+    version: &'a PathVersion,
+    /// AS numbers in order, given `asn_db`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    as_path: Option<Vec<u32>>,
+    current: bool,
+}
+
+/// `GET /api/v1/paths/{target}/versions`: every stored path version,
+/// oldest first (§21.9 P8), each with its AS path given `asn_db`.
+pub(crate) async fn versions(
+    State(s): State<Arc<AppState>>,
+    target: Result<Path<String>, PathRejection>,
+    q: Result<Query<PathQuery>, QueryRejection>,
+) -> Response {
+    let (Path(target), Query(q)) = match (target, q) {
+        (Ok(t), Ok(q)) => (t, q),
+        (Err(e), _) => return error(StatusCode::NOT_FOUND, e.body_text()),
+        (_, Err(e)) => return error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    let trace = match find(&s, &target, q.vantage.as_deref(), q.family.as_deref()) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let dir = s.data_dir.clone();
+    let raw = trace.raw_series;
+    let read =
+        tokio::task::spawn_blocking(move || rl_path::version::load_versions(&dir, raw)).await;
+    let mut list = match read {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    // The file is written once a minute; the board has the newest sweep.
+    let status = s.paths.get(raw);
+    if let Some(cur) = status.as_ref().and_then(|st| st.current.as_ref()) {
+        match list.last_mut() {
+            Some(last) if last.version == cur.version => *last = cur.clone(),
+            Some(last) if last.version > cur.version => {}
+            _ => list.push(cur.clone()),
+        }
+    }
+    let db = s
+        .enricher
+        .as_ref()
+        .and_then(|e| e.asn.as_ref())
+        .and_then(rl_path::enrich::AsnSource::get);
+    let current = status.and_then(|st| st.current.map(|c| c.version));
+    let json: Vec<VersionJson<'_>> = list
+        .iter()
+        .map(|v| VersionJson {
+            version: v,
+            as_path: db.as_ref().map(|db| rl_path::enrich::as_path(db, &v.hops)),
+            current: Some(v.version) == current,
+        })
+        .collect();
+    Json(serde_json::json!({
+        "trace": trace_json(&trace),
+        "versions": json,
+    }))
+    .into_response()
+}
+
+/// `routelith_path_*` (§21.9 P16): per trace its hop count, route changes
+/// and first lossy hop; per hop loss and median RTT with `prometheus_hops`.
+pub(crate) fn metrics(s: &AppState, m: &mut MetricsWriter) {
+    let rows: Vec<(&TraceInfo, PathStatus)> = s
+        .traces
+        .iter()
+        .filter_map(|t| s.paths.get(t.raw_series).map(|st| (t, st)))
+        .collect();
+    let labels = |t: &'_ TraceInfo| {
+        [
+            ("vantage", t.vantage.clone()),
+            ("target", t.target.clone()),
+            ("family", t.family.clone()),
+            ("group", t.group.clone()),
+        ]
+    };
+    let emit = |m: &mut MetricsWriter, name: &str, t: &TraceInfo, ttl: Option<&str>, v: f64| {
+        let l = labels(t);
+        let mut refs: Vec<(&str, &str)> = l.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        if let Some(ttl) = ttl {
+            refs.push(("ttl", ttl));
+        }
+        m.sample(name, &refs, v);
+    };
+    if rows.is_empty() {
+        return;
+    }
+    m.family(
+        "routelith_path_hops",
+        "gauge",
+        "Hops of the current path of a trace, the destination included.",
+    );
+    for (t, st) in &rows {
+        if let Some(c) = &st.current {
+            #[allow(clippy::cast_precision_loss)]
+            emit(m, "routelith_path_hops", t, None, c.hops.len() as f64);
+        }
+    }
+    m.family(
+        "routelith_path_changes_total",
+        "counter",
+        "New path versions of a trace since the server started.",
+    );
+    for (t, st) in &rows {
+        #[allow(clippy::cast_precision_loss)]
+        emit(
+            m,
+            "routelith_path_changes_total",
+            t,
+            None,
+            st.changes as f64,
+        );
+    }
+    m.family(
+        "routelith_path_first_loss_hop",
+        "gauge",
+        "Lowest TTL from which loss reaches the destination over the last 20 sweeps; 0 for none.",
+    );
+    for (t, st) in &rows {
+        emit(
+            m,
+            "routelith_path_first_loss_hop",
+            t,
+            None,
+            f64::from(st.first_loss_hop),
+        );
+    }
+    if !s.prometheus_hops {
+        return;
+    }
+    m.family(
+        "routelith_path_hop_loss_ratio",
+        "gauge",
+        "Fraction of a hop's probes without an answer over the last 20 sweeps.",
+    );
+    for (t, st) in &rows {
+        for h in &st.hops {
+            let ttl = h.ttl.to_string();
+            emit(
+                m,
+                "routelith_path_hop_loss_ratio",
+                t,
+                Some(&ttl),
+                h.loss_ratio,
+            );
+        }
+    }
+    m.family(
+        "routelith_path_hop_rtt_seconds",
+        "gauge",
+        "Median round-trip time of a hop over the last 20 sweeps.",
+    );
+    for (t, st) in &rows {
+        for h in &st.hops {
+            if let Some(us) = h.median_us {
+                let ttl = h.ttl.to_string();
+                emit(
+                    m,
+                    "routelith_path_hop_rtt_seconds",
+                    t,
+                    Some(&ttl),
+                    f64::from(us) / 1e6,
+                );
+            }
+        }
+    }
 }

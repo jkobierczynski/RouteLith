@@ -118,6 +118,8 @@ fn fixture_with(
         agents,
         traces: Vec::new(),
         enricher: None,
+        paths: Arc::default(),
+        prometheus_hops: false,
     };
     Fixture {
         router: rl_web::router(Arc::new(state)),

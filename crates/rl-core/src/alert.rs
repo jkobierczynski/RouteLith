@@ -36,7 +36,23 @@ pub enum RuleKind {
     Threshold(Threshold),
     /// A SmokePing pattern over the newest rounds.
     Pattern(Pattern),
+    /// The target's trace took a new path (§21.9 P8).
+    PathChange(PathChange),
 }
+
+/// `type = "route_changed"` or `"as_path_changed"`: raised when the
+/// target's trace takes a new path (or a new AS path), cleared once it has
+/// kept it for `hold`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathChange {
+    /// Only a new AS path raises it, not every new router.
+    pub as_path: bool,
+    pub hold_ms: i64,
+}
+
+/// How long a path must hold before a path change alert clears, unless
+/// `hold` is set.
+pub const DEFAULT_PATH_HOLD_MS: i64 = 10 * 60_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Threshold {
@@ -186,6 +202,13 @@ impl AlertRule {
                     .collect();
                 format!("{} pattern {}", p.kind.as_str(), items.join(" "))
             }
+            RuleKind::PathChange(p) => format!(
+                "{} changed; clears after {} on the new one",
+                if p.as_path { "AS path" } else { "route" },
+                crate::duration::format(std::time::Duration::from_millis(
+                    u64::try_from(p.hold_ms).unwrap_or(0)
+                ))
+            ),
         }
     }
 
@@ -194,6 +217,8 @@ impl AlertRule {
         match self.kind {
             RuleKind::Threshold(_) => "threshold",
             RuleKind::Pattern(_) => "pattern",
+            RuleKind::PathChange(p) if p.as_path => "as_path_changed",
+            RuleKind::PathChange(_) => "route_changed",
         }
     }
 }

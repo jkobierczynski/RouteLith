@@ -46,6 +46,7 @@ pub use alerts::{AlertBoard, RuleInfo};
 pub use axum::http::StatusCode;
 pub use host::{HostHealth, LatestHost, NicTotal};
 pub use metrics::MetricsWriter;
+pub use paths::{PathBoard, PathStatus};
 
 /// A series as the API lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +169,10 @@ pub struct AppState {
     /// rDNS and ASN lookups for trace hops (§21.9 P9); `None` leaves hops
     /// with their address class only.
     pub enricher: Option<Arc<rl_path::enrich::Enricher>>,
+    /// Each trace's current path, kept by the server (§21.9 P8).
+    pub paths: Arc<PathBoard>,
+    /// Per-hop loss and RTT on `/metrics` (`prometheus_hops`).
+    pub prometheus_hops: bool,
 }
 
 /// One traced target and family.
@@ -213,6 +218,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/series/{id}/data", get(api::data))
         .route("/api/v1/paths", get(paths::list))
         .route("/api/v1/paths/{target}", get(paths::path))
+        .route("/api/v1/paths/{target}/versions", get(paths::versions))
         .route("/api/v1/health", get(host::history))
         .route("/api/v1/alerts", get(alerts::alerts))
         .route("/api/v1/events", get(alerts::events))

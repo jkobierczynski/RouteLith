@@ -78,7 +78,8 @@ set `sd_id` if your site has its own) and MSGID is the event kind; RFC
 On Windows, `type = "eventlog"` writes events to the Application log as
 source `Routelith`, for Event Viewer and for forwarding with WEF: event ID
 1000 alert raised (warning), 1001 alert cleared, 1002 address changed,
-3000 server started, 3001 server stopped. The event's text is its first
+1100 route changed, 1101 AS path changed (warning), 3000 server started,
+3001 server stopped. The event's text is its first
 insertion string; the others are its fields in a fixed order (kind, time,
 vantage, target, family, series, rule, value, since, from, to; empty when
 the event has none). The MSI and `routelith service install` register the
@@ -192,8 +193,34 @@ changes. Names are looked up with the system resolver, cached for an hour.
 Windows of more than a day, or past `trace_raw_days`, come from the hop
 series (`"source": "hop_series"`): the same loss and RTTs, but no
 responders. `ctl report path` shows the address classes and AS numbers
-too. The path view, route changes, agent traces and `trace = "on_alert"`
-come in later steps.
+too.
+
+Each trace keeps path versions: the routers it goes through. A sweep fits
+the current version when every hop that answered is one of that hop's
+routers; three sweeps in a row that do not fit, and agree with each other,
+are a new version and a `route_changed` event (event ID 1100) with the
+hops that changed, such as `hop 3: 192.0.2.3 -> 192.0.2.53`. Load balancing
+(ECMP) is not a change: routers seen at one hop in the last 20 sweeps form
+one set, and a new version learns its sets for its first 20 sweeps. A lost
+reply is a wildcard. With `asn_db`, a new path through other AS numbers is
+also an `as_path_changed` event (1101). Versions are kept in
+`data_dir/paths/<id>.jsonl`; `GET /api/v1/paths/<target>/versions` lists
+them, oldest first, with their AS path. An alert rule can watch for them:
+
+```toml
+[[alert]]
+name = "route"
+type = "route_changed"   # or "as_path_changed"
+hold = "10m"             # clears once the new path held this long (1m to 24h)
+```
+
+`/metrics` has `routelith_path_hops`, `routelith_path_changes_total` and
+`routelith_path_first_loss_hop` (the lowest hop from which loss reaches the
+destination over the last 20 sweeps, 0 for none) per trace;
+`prometheus_hops = true` in `[server]` adds each hop's
+`routelith_path_hop_loss_ratio` and `routelith_path_hop_rtt_seconds` with a
+`ttl` label. The path view, agent traces and `trace = "on_alert"` come in
+later steps.
 
 History from SmokePing comes over with `routelith ctl import smokeping`,
 with the server stopped. It reads `rrdtool dump` XML, so the RRD files can

@@ -258,7 +258,7 @@ fn warm(engine: &mut Engine, data_dir: &Path, series: &[SeriesAlerts], now_ms: i
             .filter(|r| s.rules.contains(&r.name))
             .filter_map(|r| match &r.kind {
                 RuleKind::Pattern(p) => Some(p.window()),
-                RuleKind::Threshold(_) => None,
+                RuleKind::Threshold(_) | RuleKind::PathChange(_) => None,
             })
             .max()
     };
@@ -342,20 +342,7 @@ impl Alerting {
         let counts = |id: u64| counts(keys, own, agents.as_deref(), id);
         let transitions = self.engine.observe_with(series, &values(r), &counts);
         if !transitions.is_empty() {
-            for t in transitions {
-                self.board.count(t.raised);
-                let key = (t.series, t.rule.clone());
-                let quiet = if t.raised {
-                    let q = self.quiet_for(&t);
-                    self.quiet.insert(key, q.clone());
-                    q
-                } else {
-                    self.quiet.remove(&key).unwrap_or_default()
-                };
-                let e = self.alert_event(&t, &quiet);
-                self.record(e);
-            }
-            self.board.set_active(self.active());
+            self.apply(transitions);
         } else if self.mark_silenced(r.ts_ms) {
             self.board.set_active(self.active());
         }
@@ -372,6 +359,58 @@ impl Alerting {
                     self.record(e);
                 }
             }
+        }
+    }
+
+    /// Log and send raises and clears, and show the alerts raised now.
+    fn apply(&mut self, transitions: Vec<Transition>) {
+        for t in transitions {
+            self.board.count(t.raised);
+            let key = (t.series, t.rule.clone());
+            let quiet = if t.raised {
+                let q = self.quiet_for(&t);
+                self.quiet.insert(key, q.clone());
+                q
+            } else {
+                self.quiet.remove(&key).unwrap_or_default()
+            };
+            let e = self.alert_event(&t, &quiet);
+            self.record(e);
+        }
+        self.board.set_active(self.active());
+    }
+
+    /// A route or AS path change of a trace: its target's path change
+    /// rules (on the series of the same vantage and family) raise.
+    fn path_change(&mut self, e: &Event) {
+        let as_path = match e.kind {
+            EventKind::RouteChanged => false,
+            EventKind::AsPathChanged => true,
+            _ => return,
+        };
+        let series: Vec<u64> = self
+            .keys
+            .iter()
+            .filter(|(_, k)| {
+                k.vantage == e.vantage
+                    && Some(&k.target) == e.target.as_ref()
+                    && Some(&k.family) == e.family.as_ref()
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        // What changed, without the target's name (the alert adds it).
+        let what = e
+            .message
+            .split_once(": ")
+            .map_or(e.message.as_str(), |(_, rest)| rest)
+            .to_string();
+        let version = e.value.unwrap_or_default();
+        let mut transitions = Vec::new();
+        for id in series {
+            transitions.extend(self.engine.path_change(id, as_path, e.t, version, &what));
+        }
+        if !transitions.is_empty() {
+            self.apply(transitions);
         }
     }
 
@@ -543,9 +582,15 @@ impl Alerting {
         e
     }
 
-    /// An event from elsewhere (an agent's), logged and sent like any.
+    /// An event from elsewhere (an agent's, or a trace's new path),
+    /// logged and sent like any; a path change raises its alert rules.
     pub(crate) fn event(&mut self, e: Event) {
+        let path = matches!(e.kind, EventKind::RouteChanged | EventKind::AsPathChanged);
+        let copy = path.then(|| e.clone());
         self.record(e);
+        if let Some(e) = copy {
+            self.path_change(&e);
+        }
     }
 
     /// Write an event, say it on stderr and queue it for the outputs. A
@@ -625,6 +670,70 @@ mod tests {
             .into_iter()
             .map(|e| (e.kind, e.rule))
             .collect()
+    }
+
+    #[test]
+    fn a_route_change_raises_its_rule_until_the_route_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = "[defaults]\nalerts = [\"route\"]\n[[alert]]\nname = \"route\"\n\
+                     type = \"route_changed\"\nhold = \"2m\"\n";
+        let cfg = config(dir.path(), rules);
+        let mut a = start(&cfg, &series(&["route"]), T0).unwrap();
+        a.clock = || T0 + 2 * STEP;
+        a.round(1, &round(0, 5, "192.0.2.1"));
+        let mut e = Event::new(
+            T0 + 30_000,
+            EventKind::RouteChanged,
+            "local",
+            "a (v4): route changed to path version 2: hop 3: 192.0.2.3 -> 192.0.2.103",
+        );
+        e.target = Some("a".into());
+        e.family = Some("v4".into());
+        e.series = Some(9);
+        e.value = Some(2.0);
+        a.event(e.clone());
+        // Another trace's change, and an AS path change, raise nothing more.
+        let mut other = e.clone();
+        other.target = Some("b".into());
+        a.event(other);
+        let mut asp = e.clone();
+        asp.kind = EventKind::AsPathChanged;
+        a.event(asp);
+        assert_eq!(a.board.active().len(), 1);
+        for i in 1..4 {
+            a.round(1, &round(i, 5, "192.0.2.1"));
+        }
+        let k = kinds(dir.path());
+        let alerts: Vec<&(EventKind, Option<String>)> = k
+            .iter()
+            .filter(|(k, _)| matches!(k, EventKind::AlertRaised | EventKind::AlertCleared))
+            .collect();
+        assert_eq!(
+            alerts,
+            vec![
+                &(EventKind::AlertRaised, Some("route".to_string())),
+                &(EventKind::AlertCleared, Some("route".to_string())),
+            ]
+        );
+        let log = rl_store::read_events(dir.path(), 0, i64::MAX).unwrap();
+        let raised = log
+            .iter()
+            .find(|e| e.kind == EventKind::AlertRaised)
+            .unwrap();
+        assert!(
+            raised
+                .message
+                .contains("route raised: route changed to path version 2: hop 3"),
+            "{}",
+            raised.message
+        );
+        assert_eq!(raised.series, Some(1));
+        let cleared = log
+            .iter()
+            .find(|e| e.kind == EventKind::AlertCleared)
+            .unwrap();
+        // Raised at 0:30, held 2 minutes: the round at 3:00 clears it.
+        assert_eq!(cleared.t, T0 + 3 * STEP);
     }
 
     #[test]

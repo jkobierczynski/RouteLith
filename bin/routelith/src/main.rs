@@ -12,6 +12,7 @@ mod check;
 mod health;
 mod import;
 mod pathreport;
+mod pathwatch;
 mod render;
 mod report;
 mod server;

@@ -473,3 +473,46 @@ fn too_few_vantages_are_reported() {
     let e = correlated();
     assert_eq!(e.unreachable_groups(), [("down".to_string(), 9, 1)]);
 }
+
+#[test]
+fn a_path_change_raises_and_clears_after_its_hold() {
+    let rule = |name: &str, as_path| AlertRule {
+        name: name.into(),
+        kind: RuleKind::PathChange(alert::PathChange {
+            as_path,
+            hold_ms: 3 * STEP,
+        }),
+        min_vantages: 1,
+        line: 1,
+    };
+    let mut e = Engine::new(
+        vec![rule("route", false), rule("asp", true)],
+        [(7, vec!["route".to_string(), "asp".to_string()])],
+    );
+    // Rounds alone raise nothing.
+    assert!(run(&mut e, &[round(0, 5, 20), round(1, 5, 0)]).is_empty());
+    let t = e.path_change(7, false, 2 * STEP, 2.0, "hop 3: a -> b");
+    assert_eq!(t.len(), 1);
+    assert!(t[0].raised);
+    assert_eq!(t[0].rule, "route");
+    assert_eq!(t[0].value, Some(2.0));
+    assert_eq!(t[0].message, "route raised: hop 3: a -> b");
+    // Another change while raised holds it longer, without a second raise.
+    assert!(e.path_change(7, false, 4 * STEP, 3.0, "x").is_empty());
+    let mut cleared = Vec::new();
+    for i in 5..9 {
+        cleared.extend(e.observe(7, &round(i, 5, 0)).into_iter().map(|t| (i, t)));
+    }
+    assert_eq!(cleared.len(), 1);
+    let (at, t) = &cleared[0];
+    assert_eq!(*at, 7);
+    assert!(!t.raised);
+    assert_eq!(t.since_ms, 2 * STEP);
+    assert_eq!(t.message, "route cleared: the route held for 3m");
+    // Restored after a restart, it clears its hold after the raise.
+    let mut e2 = Engine::new(vec![rule("asp", true)], [(7, vec!["asp".to_string()])]);
+    assert!(e2.restore_with(7, "asp", 10 * STEP, Some(4.0), Vec::new()));
+    assert!(e2.observe(7, &round(12, 5, 0)).is_empty());
+    assert_eq!(e2.observe(7, &round(13, 5, 0)).len(), 1);
+    assert!(e.active().is_empty());
+}

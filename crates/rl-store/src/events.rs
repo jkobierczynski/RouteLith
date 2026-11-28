@@ -47,6 +47,11 @@ pub enum EventKind {
     AgentClockOk,
     /// Rounds its spool dropped; `value` is how many.
     AgentRoundsLost,
+    /// A trace took a new path (§21.9 P8); `from` and `to` are the paths,
+    /// `value` the new version.
+    RouteChanged,
+    /// A trace's AS path changed; `from` and `to` are the AS paths.
+    AsPathChanged,
     /// A kind written by a newer version.
     #[serde(other)]
     Unknown,
@@ -67,6 +72,8 @@ impl EventKind {
             EventKind::AgentClockSkew => "agent_clock_skew",
             EventKind::AgentClockOk => "agent_clock_ok",
             EventKind::AgentRoundsLost => "agent_rounds_lost",
+            EventKind::RouteChanged => "route_changed",
+            EventKind::AsPathChanged => "as_path_changed",
             EventKind::Unknown => "unknown",
         }
     }
@@ -308,7 +315,7 @@ mod tests {
         log.append(&raised(T0)).unwrap();
         let path = events_dir(tmp.path()).join("2025-11-19.jsonl");
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(b"{\"t\":5,\"kind\":\"route_changed\",\"vantage\":\"x\"}\n{\"t\":176")
+        f.write_all(b"{\"t\":5,\"kind\":\"from_a_newer_version\",\"vantage\":\"x\"}\n{\"t\":176")
             .unwrap();
         drop(f);
         log.append(&raised(T0 + 1)).unwrap();

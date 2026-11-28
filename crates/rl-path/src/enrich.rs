@@ -338,6 +338,37 @@ impl Enricher {
     }
 }
 
+/// The AS numbers a path goes through, in order and each once per run:
+/// per TTL the first responder with a public address the database knows.
+/// TTLs with none are skipped.
+pub fn as_path(db: &AsnDb, hops: &[Vec<IpAddr>]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for h in hops {
+        let asn = h
+            .iter()
+            .filter(|a| classify(**a).is_public())
+            .find_map(|a| db.lookup(*a).map(|i| i.asn));
+        if let Some(asn) = asn {
+            if out.last() != Some(&asn) {
+                out.push(asn);
+            }
+        }
+    }
+    out
+}
+
+/// `AS64500 AS13335`, or `-` for none.
+pub fn as_path_text(path: &[u32]) -> String {
+    if path.is_empty() {
+        "-".to_string()
+    } else {
+        path.iter()
+            .map(|a| format!("AS{a}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -368,6 +399,17 @@ bad line
         assert_eq!(at("::ffff:8.8.8.8"), Some((15169, "GOOGLE".into())));
         assert_eq!(at("9.9.9.9"), None);
         assert_eq!(at("0.0.0.1"), None);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let hops = vec![
+            vec![ip("192.168.1.1")],
+            vec![ip("8.8.4.4")],
+            vec![],
+            vec![ip("9.9.9.9"), ip("8.8.8.8")],
+            vec![ip("1.0.0.1")],
+        ];
+        assert_eq!(as_path(&db, &hops), vec![15169, 13335]);
+        assert_eq!(as_path_text(&as_path(&db, &hops)), "AS15169 AS13335");
+        assert_eq!(as_path_text(&[]), "-");
     }
 
     #[test]

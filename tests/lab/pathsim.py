@@ -8,6 +8,10 @@ drops a share LOSS of its own Time Exceeded replies (as a router that rate
 limits ICMP does); FORWARD_LOSS drops that share of the packets passing
 router LOSSY, so the loss shows at every hop after it too.
 
+ECMP_HOP (0 = none) answers from one of two routers at random, router t
+or router 100 + t, as a load-balanced hop does. SIGUSR1 switches the route:
+from then on routers SWITCH_FROM and up are router 50 + t instead.
+
 Addresses (documentation ranges):
   destination  198.51.100.10        2001:db8:100::10
   router t     192.0.2.t            2001:db8:2::t
@@ -18,6 +22,7 @@ import fcntl
 import heapq
 import os
 import random
+import signal
 import struct
 import sys
 import threading
@@ -32,18 +37,30 @@ LOSSY = int(os.environ.get("LOSSY", "3"))
 LOSS = float(os.environ.get("LOSS", "0.3"))
 FORWARD_LOSS = float(os.environ.get("FORWARD_LOSS", "0"))
 HOP_DELAY = float(os.environ.get("HOP_DELAY_MS", "1")) / 1000.0
+ECMP_HOP = int(os.environ.get("ECMP_HOP", "0"))
+SWITCH_FROM = int(os.environ.get("SWITCH_FROM", "3"))
+switched = False
 random.seed(int(os.environ.get("SEED", "1")))
 
 DEST4 = bytes([198, 51, 100, 10])
 DEST6 = bytes.fromhex("20010db8010000000000000000000010")
 
 
+def router_number(t):
+    """The router that answers at TTL t now."""
+    if switched and t >= SWITCH_FROM:
+        return 50 + t
+    if t == ECMP_HOP and random.random() < 0.5:
+        return 100 + t
+    return t
+
+
 def router4(t):
-    return bytes([192, 0, 2, t])
+    return bytes([192, 0, 2, router_number(t)])
 
 
 def router6(t):
-    return bytes.fromhex("20010db8000200000000000000000000")[:15] + bytes([t])
+    return bytes.fromhex("20010db8000200000000000000000000")[:15] + bytes([router_number(t)])
 
 
 def csum(b):
@@ -119,7 +136,13 @@ def answer(ttl, now, reply, exceeded):
     return now + HOPS * HOP_DELAY, reply()
 
 
+def switch(*_):
+    global switched
+    switched = True
+
+
 def main():
+    signal.signal(signal.SIGUSR1, switch)
     fd = os.open("/dev/net/tun", os.O_RDWR)
     fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", sys.argv[1].encode(), IFF_TUN | IFF_NO_PI))
     sender = Sender(fd)
@@ -151,7 +174,10 @@ def main():
                 ttl,
                 now,
                 lambda: ipv6(DEST6, src, icmp6(DEST6, src, 129, 0, body[4:])),
-                lambda t: ipv6(router6(t), src, icmp6(router6(t), src, 3, 0, b"\0\0\0\0" + quoted)),
+                # One router per answer: its address is in the checksum too.
+                lambda t: (lambda r: ipv6(r, src, icmp6(r, src, 3, 0, b"\0\0\0\0" + quoted)))(
+                    router6(t)
+                ),
             )
         else:
             continue
