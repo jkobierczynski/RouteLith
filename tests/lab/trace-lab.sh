@@ -31,6 +31,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SWEEPS=${SWEEPS:-300}
 UI_PORT=${UI_PORT:-18080}
 SERVER_SECS=${SERVER_SECS:-150}
+AGENT_PORT=${AGENT_PORT:-18443}
 RTT_TOL_MS=${RTT_TOL_MS:-0.5}
 # The simulator is a Python script, so its replies are only as punctual as
 # the machine is idle. In CI (CI is set) an RTT off by more than
@@ -58,6 +59,7 @@ SIM=
 OUT=$(mktemp -d)
 cleanup() {
     [[ -n $SIM ]] && kill "$SIM" 2>/dev/null || true
+    [[ -n ${AGENT:-} ]] && kill "$AGENT" 2>/dev/null || true
     [[ -n ${SERVER:-} ]] && kill "$SERVER" 2>/dev/null || true
     rm -rf "$OUT"
 }
@@ -143,16 +145,19 @@ done
 
 # The server: a continuous trace at 0.5 s with 10 s hop rounds, hop 2
 # load-balanced over two routers; 20 s before the end the route switches
-# from hop 3 on.
+# from hop 3 on. An agent, "edge", traces the same path for the server
+# (§21.9 P10): its sweeps and hop rounds come in over the agent stream.
 start_sim HOPS=5 LOSSY=3 LOSS=0.3 FORWARD_LOSS=0 HOP_DELAY_MS=2 SEED=3 ECMP_HOP=2 SWITCH_FROM=3
 # nobody needs to reach the data directory inside mktemp's 0700 folder.
 chmod 755 "$OUT"
-mkdir "$OUT/data"
-chown 65534:65534 "$OUT/data"
+mkdir "$OUT/data" "$OUT/agent"
+chown 65534:65534 "$OUT/data" "$OUT/agent"
 cat > "$OUT/server.toml" <<EOF
 [server]
 data_dir = "$OUT/data"
+vantage = "home"
 listen_ui = "127.0.0.1:$UI_PORT"
+listen_agents = "127.0.0.1:$AGENT_PORT"
 
 [defaults]
 step = "60s"
@@ -165,6 +170,7 @@ hold = "1m"
 
 [[group]]
 name = "lab"
+vantages = ["home", "edge"]
 alerts = ["route"]
 
   [[group.target]]
@@ -175,19 +181,32 @@ alerts = ["route"]
   trace_step = "10s"
   max_ttl = 8
 EOF
+as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all "$@"; }
+TOKEN=$(as_nobody "$BIN" ctl agent add edge -c "$OUT/server.toml" | grep -o 'rlt1-[^ ]*')
+printf 'server = "127.0.0.1:%d"\ndata_dir = "%s/agent"\n' "$AGENT_PORT" "$OUT" > "$OUT/agent.toml"
+# Started directly (not through as_nobody), so $! is the process itself.
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
     "$BIN" server -c "$OUT/server.toml" --stats-interval 0 2> "$OUT/server.log" &
 SERVER=$!
-sleep $((SERVER_SECS - 20))
+sleep 2
+as_nobody "$BIN" agent enroll -c "$OUT/agent.toml" --token "$TOKEN" > /dev/null || status=1
+setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
+    "$BIN" agent run -c "$OUT/agent.toml" 2> "$OUT/agent.log" &
+AGENT=$!
+sleep $((SERVER_SECS - 22))
 # The path API while the server runs: the same hops, each labelled
 # "documentation" (the lab's addresses are RFC 5737 ones), and both of
 # hop 2's routers.
-python3 - "$UI_PORT" <<'APIEOF' || status=1
+for vantage in home edge; do
+python3 - "$UI_PORT" "$vantage" <<'APIEOF' || status=1
 import json, sys, urllib.request
-url = f"http://127.0.0.1:{sys.argv[1]}/api/v1/paths/dest?range=3h"
+vantage = sys.argv[2]
+url = f"http://127.0.0.1:{sys.argv[1]}/api/v1/paths/dest?range=3h&vantage={vantage}"
 r = json.load(urllib.request.urlopen(url, timeout=10))
 hops = r["hops"]
 fail = []
+if r["trace"]["vantage"] != vantage:
+    fail.append(f"the trace of vantage {r['trace']['vantage']}")
 if r["source"] != "sweeps" or [h["ttl"] for h in hops] != [1, 2, 3, 4, 5]:
     fail.append(f"source {r['source']}, hops {[h['ttl'] for h in hops]}")
 for h in hops:
@@ -202,20 +221,24 @@ if ecmp != ["192.0.2.102", "192.0.2.2"]:
 if not hops[-1]["is_dest"]:
     fail.append("the last hop is not the destination")
 if fail:
-    print("FAIL path API: " + "; ".join(fail))
+    print(f"FAIL path API from {vantage}: " + "; ".join(fail))
     sys.exit(1)
-print(f"PASS path API ({r['sweeps']} sweeps, hop 3 loss {hops[2]['loss_pct']:.1f} %)")
+print(f"PASS path API from {vantage} ({r['sweeps']} sweeps, hop 3 loss {hops[2]['loss_pct']:.1f} %)")
 APIEOF
+done
 # Switch the route: one route_changed within 3 sweeps (1.5 s) with the
 # right diff, its alert, and no change before it from hop 2's ECMP.
 SWITCH_MS=$(date +%s%3N)
 kill -USR1 "$SIM"
 sleep 20
-python3 - "$UI_PORT" "$SWITCH_MS" <<'ROUTEEOF' || status=1
+for vantage in home edge; do
+python3 - "$UI_PORT" "$SWITCH_MS" "$vantage" <<'ROUTEEOF' || status=1
 import json, sys, urllib.request
 base = f"http://127.0.0.1:{sys.argv[1]}/api/v1"
 switch = int(sys.argv[2])
+vantage = sys.argv[3]
 ev = json.load(urllib.request.urlopen(f"{base}/events?target=dest&limit=500", timeout=10))["events"]
+ev = [e for e in ev if e.get("vantage") == vantage]
 fail = []
 routes = [e for e in ev if e["kind"] == "route_changed"]
 want = "hop 3: 192.0.2.3 -> 192.0.2.53; hop 4: 192.0.2.4 -> 192.0.2.54"
@@ -229,20 +252,25 @@ else:
         fail.append(f"diff {e['message']!r}, want {want!r}")
 if not any(e["kind"] == "alert_raised" and e.get("rule") == "route" for e in ev):
     fail.append("no alert_raised for the route rule")
-v = json.load(urllib.request.urlopen(f"{base}/paths/dest/versions", timeout=10))["versions"]
+v = json.load(urllib.request.urlopen(f"{base}/paths/dest/versions?vantage={vantage}", timeout=10))["versions"]
 if len(v) != 2 or v[0]["hops"][1] != ["192.0.2.2", "192.0.2.102"] or not v[1]["current"]:
     fail.append(f"versions {[(x['version'], x['hops']) for x in v]}")
 if fail:
-    print("FAIL route change: " + "; ".join(fail))
+    print(f"FAIL route change from {vantage}: " + "; ".join(fail))
     sys.exit(1)
-print(f"PASS route change ({routes[0]['t'] - switch} ms after the switch: {want})")
+print(f"PASS route change from {vantage} ({routes[0]['t'] - switch} ms after the switch: {want})")
 ROUTEEOF
+done
+kill -INT "$AGENT" 2>/dev/null || true
+wait "$AGENT" || true
+AGENT=
 kill -INT "$SERVER" 2>/dev/null || true
 if ! wait "$SERVER"; then
     echo "FAIL server exited with an error"
     status=1
 fi
 cat "$OUT/server.log"
+grep -E "configuration|refused|error" "$OUT/agent.log" | sed 's/^/agent: /' || true
 SERVER=
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
     "$BIN" ctl report path -c "$OUT/server.toml" --target dest --last 1h --json > "$OUT/path.json" || status=1

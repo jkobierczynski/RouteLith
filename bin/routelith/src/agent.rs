@@ -328,7 +328,8 @@ impl Outbox {
     }
 }
 
-/// What this agent can measure, for Hello: ICMP only where it may send it.
+/// What this agent can measure, for Hello: ICMP and traces only where it
+/// may send ICMP.
 fn capabilities() -> Vec<String> {
     let mut caps = Vec::new();
     if rl_probe::check_permission(false).is_ok() {
@@ -337,7 +338,11 @@ fn capabilities() -> Vec<String> {
     if rl_probe::check_permission(true).is_ok() {
         caps.push("icmp6".to_string());
     }
+    let icmp = !caps.is_empty();
     caps.extend(["tcp", "dns", "http"].map(String::from));
+    if icmp {
+        caps.push("trace".to_string());
+    }
     caps
 }
 
@@ -521,6 +526,9 @@ struct Measuring {
     allow: Arc<AllowList>,
     stats: Arc<Stats>,
     sink: Sink,
+    /// Where trace sweeps go: the spool, as rounds with `sweep` set.
+    sweeps: rl_sched::SweepSink,
+    max_pps: u32,
     version: Option<String>,
     stop: Option<tokio::sync::watch::Sender<bool>>,
     jobs: tokio::task::JoinSet<()>,
@@ -528,6 +536,11 @@ struct Measuring {
 
 impl Measuring {
     fn new(name: &str, max_pps: u32, outbox: Arc<Outbox>) -> Self {
+        let sweep_box = outbox.clone();
+        let sweeps: rl_sched::SweepSink = Arc::new(move |raw, s| {
+            let record = rl_path::report::record_of(&s);
+            sweep_box.push(rl_fed::assign::sweep_to_wire(raw, &record))
+        });
         let sink: Sink = Arc::new(move |c: Completed| {
             let round = match crate::server::stored(&c) {
                 Ok(r) => r,
@@ -552,6 +565,8 @@ impl Measuring {
             allow: Arc::default(),
             stats: Arc::new(Stats::default()),
             sink,
+            sweeps,
+            max_pps,
             version: None,
             stop: None,
             jobs: tokio::task::JoinSet::new(),
@@ -581,6 +596,8 @@ impl Measuring {
         let mut probes: HashMap<ProbeConfig, Arc<dyn Probe>> = HashMap::new();
         let mut icmp_ok: [Option<Result<(), String>>; 2] = [None, None];
         let mut started = 0usize;
+        // Packets per second on average, against max_pps for the traces.
+        let mut pps = 0.0f64;
         for a in &snap.assignments {
             let spec = match rl_fed::assign::spec(a) {
                 Ok(s) => s,
@@ -648,6 +665,7 @@ impl Measuring {
                 v6_usable,
                 schedule: spec.schedule,
             };
+            pps += job.schedule.pps();
             self.jobs.spawn(rl_sched::run_job(
                 job,
                 probe,
@@ -657,9 +675,15 @@ impl Measuring {
             ));
             started += 1;
         }
+        let traced = self.start_traces(&snap.traces, pps, &mut refused, &stop_rx);
         eprintln!(
-            "routelith agent: configuration {}: measuring {started} series{}",
+            "routelith agent: configuration {}: measuring {started} series{}{}",
             snap.version,
+            match traced {
+                0 => String::new(),
+                1 => ", tracing 1 path".to_string(),
+                n => format!(", tracing {n} paths"),
+            },
             if refused.is_empty() {
                 String::new()
             } else {
@@ -680,6 +704,108 @@ impl Measuring {
         }
     }
 }
+
+impl Measuring {
+    /// Start the traces of a snapshot (§21.9 P10), in order, while they
+    /// fit: at most [`MAX_TRACES`], and with the series already started
+    /// (`pps`) within max_pps. Refusals name a trace by its raw series.
+    /// Returns how many started.
+    fn start_traces(
+        &mut self,
+        traces: &[pb::TraceAssignment],
+        mut pps: f64,
+        refused: &mut Vec<pb::Refusal>,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> usize {
+        let mut started = 0usize;
+        for t in traces {
+            let spec = match rl_fed::assign::trace_spec(t) {
+                Ok(s) => s,
+                Err(e) => {
+                    refused.push(refusal(t.raw_series, e.to_string()));
+                    continue;
+                }
+            };
+            let icmp = ProbeConfig::Icmp {
+                payload_size: u16::try_from(rl_path::PAYLOAD_SIZE).unwrap_or(u16::MAX),
+            };
+            let each_round = match self.allow.check(&spec.host, &icmp) {
+                Verdict::Allowed => false,
+                Verdict::EachRound => true,
+                Verdict::Refused(why) => {
+                    refused.push(refusal(t.raw_series, why));
+                    continue;
+                }
+            };
+            let permitted = |v6: bool| rl_probe::check_permission(v6).map_err(|e| e.to_string());
+            let mut v6_usable = true;
+            let check = match spec.family {
+                Family::V4 => permitted(false),
+                Family::V6 => permitted(true),
+                _ => {
+                    v6_usable = permitted(true).is_ok();
+                    if v6_usable { Ok(()) } else { permitted(false) }
+                }
+            };
+            if let Err(e) = check {
+                refused.push(refusal(t.raw_series, format!("cannot send ICMP: {e}")));
+                continue;
+            }
+            if started >= MAX_TRACES {
+                refused.push(refusal(
+                    t.raw_series,
+                    format!("this agent traces at most {MAX_TRACES} paths"),
+                ));
+                continue;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let trace_pps = spec.trace.probes_per_day() as f64 / 86_400.0;
+            if pps + trace_pps > f64::from(self.max_pps) {
+                refused.push(refusal(
+                    t.raw_series,
+                    format!(
+                        "tracing it would need {:.1} packets/s on average, above this agent's max_pps = {}",
+                        pps + trace_pps,
+                        self.max_pps
+                    ),
+                ));
+                continue;
+            }
+            pps += trace_pps;
+            // A host name passes a network entry only with the address
+            // it resolves to.
+            let allow = self.allow.clone();
+            let open: rl_sched::OpenTracer = Arc::new(move |addr| {
+                if each_round && !allow.allows_addr(addr) {
+                    return Err(format!("{addr} is not in this agent's allow list"));
+                }
+                rl_path::open(addr).map_err(|e| e.to_string())
+            });
+            let job = rl_sched::TraceJob {
+                hop_series: t.hop_series.clone(),
+                raw_series: t.raw_series,
+                vantage: self.name.clone(),
+                target: t.target.clone(),
+                host: spec.host,
+                family: spec.family,
+                v6_usable,
+                cfg: spec.trace,
+            };
+            self.jobs.spawn(rl_sched::run_trace(
+                job,
+                open,
+                self.sink.clone(),
+                self.sweeps.clone(),
+                stop.clone(),
+            ));
+            started += 1;
+        }
+        started
+    }
+}
+
+/// Traces one agent runs at most, as `max_trace_targets` on a server.
+const MAX_TRACES: usize = 50;
 
 fn refusal(series_id: u64, reason: String) -> pb::Refusal {
     pb::Refusal { series_id, reason }

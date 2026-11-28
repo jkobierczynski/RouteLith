@@ -31,6 +31,10 @@ pub(crate) struct PathArgs {
     /// Series of a `both` target: v4 or v6 (default: the only one, else v4).
     #[arg(long)]
     family: Option<String>,
+    /// Vantage that traced it, such as an agent's name (default: the
+    /// config's).
+    #[arg(long)]
+    vantage: Option<String>,
     /// Window ending now.
     #[arg(long, default_value = "10m", value_parser = parse_duration)]
     last: Duration,
@@ -76,7 +80,7 @@ fn report(args: &PathArgs, now: i64) -> Result<String, (u8, String)> {
     })?;
     let dir = &cfg.server.data_dir;
     let reader = Reader::open(dir).map_err(|e| (2, format!("{}: {e}", dir.display())))?;
-    let vantage = &cfg.server.vantage;
+    let vantage = args.vantage.as_ref().unwrap_or(&cfg.server.vantage);
     let raw_name = format!("{}#", args.target);
     // Families with raw sweeps of this target.
     let families: Vec<&str> = reader

@@ -70,7 +70,8 @@ pub struct Hello {
     #[prost(uint64, tag = "4")]
     pub acked_seq: u64,
     /// What the agent can measure (§21.7 G10): "icmp4", "icmp6", "tcp",
-    /// "dns", "http". The server does not assign it the rest.
+    /// "dns", "http", and "trace" for an agent that runs traces (§21.9 P10).
+    /// The server does not assign it the rest.
     #[prost(string, repeated, tag = "5")]
     pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
@@ -115,6 +116,9 @@ pub struct ConfigSnapshot {
     pub version: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub assignments: ::prost::alloc::vec::Vec<Assignment>,
+    /// Paths to trace (§21.9 P10).
+    #[prost(message, repeated, tag = "3")]
+    pub traces: ::prost::alloc::vec::Vec<TraceAssignment>,
 }
 /// One series to measure.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -130,6 +134,26 @@ pub struct Assignment {
     /// Host, schedule and probe settings as JSON (rl_fed::assign::Spec), so
     /// probe settings can grow without protocol changes.
     #[prost(bytes = "vec", tag = "4")]
+    pub spec_json: ::prost::alloc::vec::Vec<u8>,
+}
+/// One target and family to trace continuously. The agent sends each sweep
+/// as a Round with `sweep` set and series_id = raw_series, and every
+/// trace step one ordinary Round per TTL under its hop series.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TraceAssignment {
+    /// The raw sweeps' series; refusals name the trace by it.
+    #[prost(uint64, tag = "1")]
+    pub raw_series: u64,
+    #[prost(string, tag = "2")]
+    pub target: ::prost::alloc::string::String,
+    /// "v4", "v6" or "prefer-v6".
+    #[prost(string, tag = "3")]
+    pub family: ::prost::alloc::string::String,
+    /// Hop series, TTL 1 first, one per TTL up to the trace's max TTL.
+    #[prost(uint64, repeated, tag = "4")]
+    pub hop_series: ::prost::alloc::vec::Vec<u64>,
+    /// Host and trace settings as JSON (rl_fed::assign::TraceSpec).
+    #[prost(bytes = "vec", tag = "5")]
     pub spec_json: ::prost::alloc::vec::Vec<u8>,
 }
 /// The agent took a snapshot.
@@ -156,7 +180,7 @@ pub struct ResultBatch {
     pub rounds: ::prost::alloc::vec::Vec<Round>,
 }
 /// One round, as the store keeps it (§6).
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Round {
     /// Per agent, increasing by one per round.
     #[prost(uint64, tag = "1")]
@@ -190,6 +214,73 @@ pub struct Round {
     /// HTTP targets: median phase times and the certificate's expiry.
     #[prost(message, optional, tag = "13")]
     pub http: ::core::option::Option<HttpSummary>,
+    /// Set for a trace's sweep (§21.9 P10) instead of a round: series_id is
+    /// the raw series, ts_ms the sweep's start, timing its backend; the round
+    /// fields stay empty. It takes a seq and goes through the spool like a
+    /// round.
+    #[prost(message, optional, tag = "14")]
+    pub sweep: ::core::option::Option<TraceSweep>,
+}
+/// One sweep: the answer at each TTL, TTL 1 first.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TraceSweep {
+    #[prost(message, repeated, tag = "1")]
+    pub hops: ::prost::alloc::vec::Vec<TraceHop>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TraceHop {
+    #[prost(enumeration = "trace_hop::Kind", tag = "1")]
+    pub kind: i32,
+    /// Who answered: 4 or 16 bytes, empty if nobody (or unknown).
+    #[prost(bytes = "vec", tag = "2")]
+    pub from: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub rtt_us: u32,
+    /// ICMP code of an Unreachable.
+    #[prost(uint32, tag = "4")]
+    pub code: u32,
+}
+/// Nested message and enum types in `TraceHop`.
+pub mod trace_hop {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Kind {
+        Lost = 0,
+        /// The probe never left the agent.
+        SendFailed = 1,
+        /// A router answered: the path goes on.
+        TimeExceeded = 2,
+        /// The destination answered.
+        Reply = 3,
+        /// Destination unreachable: the path ends here.
+        Unreachable = 4,
+    }
+    impl Kind {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Lost => "LOST",
+                Self::SendFailed => "SEND_FAILED",
+                Self::TimeExceeded => "TIME_EXCEEDED",
+                Self::Reply => "REPLY",
+                Self::Unreachable => "UNREACHABLE",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "LOST" => Some(Self::Lost),
+                "SEND_FAILED" => Some(Self::SendFailed),
+                "TIME_EXCEEDED" => Some(Self::TimeExceeded),
+                "REPLY" => Some(Self::Reply),
+                "UNREACHABLE" => Some(Self::Unreachable),
+                _ => None,
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HttpSummary {

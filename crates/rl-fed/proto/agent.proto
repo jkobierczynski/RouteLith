@@ -61,7 +61,8 @@ message Hello {
   // The highest seq the agent has an Ack for.
   uint64 acked_seq = 4;
   // What the agent can measure (§21.7 G10): "icmp4", "icmp6", "tcp",
-  // "dns", "http". The server does not assign it the rest.
+  // "dns", "http", and "trace" for an agent that runs traces (§21.9 P10).
+  // The server does not assign it the rest.
   repeated string capabilities = 5;
 }
 
@@ -90,6 +91,8 @@ message ConfigSnapshot {
   // Changes whenever any assignment changes.
   string version = 1;
   repeated Assignment assignments = 2;
+  // Paths to trace (§21.9 P10).
+  repeated TraceAssignment traces = 3;
 }
 
 // One series to measure.
@@ -102,6 +105,21 @@ message Assignment {
   // Host, schedule and probe settings as JSON (rl_fed::assign::Spec), so
   // probe settings can grow without protocol changes.
   bytes spec_json = 4;
+}
+
+// One target and family to trace continuously. The agent sends each sweep
+// as a Round with `sweep` set and series_id = raw_series, and every
+// trace step one ordinary Round per TTL under its hop series.
+message TraceAssignment {
+  // The raw sweeps' series; refusals name the trace by it.
+  uint64 raw_series = 1;
+  string target = 2;
+  // "v4", "v6" or "prefer-v6".
+  string family = 3;
+  // Hop series, TTL 1 first, one per TTL up to the trace's max TTL.
+  repeated uint64 hop_series = 4;
+  // Host and trace settings as JSON (rl_fed::assign::TraceSpec).
+  bytes spec_json = 5;
 }
 
 // The agent took a snapshot.
@@ -143,6 +161,36 @@ message Round {
   uint32 flags = 12;
   // HTTP targets: median phase times and the certificate's expiry.
   HttpSummary http = 13;
+  // Set for a trace's sweep (§21.9 P10) instead of a round: series_id is
+  // the raw series, ts_ms the sweep's start, timing its backend; the round
+  // fields stay empty. It takes a seq and goes through the spool like a
+  // round.
+  TraceSweep sweep = 14;
+}
+
+// One sweep: the answer at each TTL, TTL 1 first.
+message TraceSweep {
+  repeated TraceHop hops = 1;
+}
+
+message TraceHop {
+  enum Kind {
+    LOST = 0;
+    // The probe never left the agent.
+    SEND_FAILED = 1;
+    // A router answered: the path goes on.
+    TIME_EXCEEDED = 2;
+    // The destination answered.
+    REPLY = 3;
+    // Destination unreachable: the path ends here.
+    UNREACHABLE = 4;
+  }
+  Kind kind = 1;
+  // Who answered: 4 or 16 bytes, empty if nobody (or unknown).
+  bytes from = 2;
+  uint32 rtt_us = 3;
+  // ICMP code of an Unreachable.
+  uint32 code = 4;
 }
 
 message HttpSummary {
