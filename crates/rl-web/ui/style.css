@@ -318,5 +318,10 @@ table.hops { border-collapse: collapse; min-width: 100%; font-size: 13px; margin
 .versions-list { list-style: none; padding: 0; }
 .versions-list li { padding: 6px 0; border-top: 1px solid var(--line); }
 .versions-list li:first-child { border-top: 0; }
+.pins-list { list-style: none; padding: 0; }
+.pins-list li { padding: 6px 0; border-top: 1px solid var(--line); }
+.pins-list li:first-child { border-top: 0; }
+.trace-run { margin: 8px 0; }
+.trace-run button { margin-left: 4px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .as-change { color: var(--route); }

@@ -1104,16 +1104,18 @@ impl Validator<'_> {
             t.trace = None;
             trace_refused.push(t.id.clone());
         }
+        // An on_alert trace starts with the target's alerts (§21.9 P12).
         for t in targets
             .iter()
             .filter(|t| t.trace.is_some_and(|c| c.mode == TraceMode::OnAlert))
+            .filter(|t| t.alerts.is_empty())
         {
             let at = self.line_starts.get(t.line - 1).map_or(0..0, |&o| o..o);
             self.warning(
                 &at,
                 format!(
-                    "target {:?}: trace = \"on_alert\" is not run by this version yet; \
-                     only continuous traces are",
+                    "target {:?}: trace = \"on_alert\", but no alert rule applies to it, \
+                     so it is traced only by hand (Trace now)",
                     t.id
                 ),
             );
@@ -5665,7 +5667,7 @@ alerts = ["route", "asp"]
     }
 
     #[test]
-    fn on_alert_traces_are_accepted_with_a_warning() {
+    fn an_on_alert_trace_without_alerts_is_traced_only_by_hand() {
         let src = "[server]\ndata_dir = \"/x\"\n[[group]]\nname = \"G\"\n  \
                    [[group.target]]\n  name = \"a\"\n  host = \"192.0.2.1\"\n  trace = \"on_alert\"\n";
         let p = parse(src);
@@ -5674,7 +5676,20 @@ alerts = ["route", "asp"]
         assert!(
             p.diagnostics
                 .iter()
-                .any(|d| d.message.contains("not run by this version"))
+                .any(|d| d.message.contains("traced only by hand"))
+        );
+        // With a rule that applies: no warning.
+        let src = "[server]\ndata_dir = \"/x\"\n[[alert]]\nname = \"slow\"\nmetric = \"median\"\ncondition = \"> 50ms\"\n\
+                   [[group]]\nname = \"G\"\nalerts = [\"slow\"]\n  [[group.target]]\n  \
+                   name = \"a\"\n  host = \"192.0.2.1\"\n  trace = \"on_alert\"\n";
+        let p = parse(src);
+        assert!(p.config.is_some(), "{:?}", p.diagnostics);
+        assert!(
+            !p.diagnostics
+                .iter()
+                .any(|d| d.message.contains("traced only by hand")),
+            "{:?}",
+            p.diagnostics
         );
     }
 }

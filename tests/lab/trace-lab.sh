@@ -147,6 +147,8 @@ done
 # load-balanced over two routers; 20 s before the end the route switches
 # from hop 3 on. An agent, "edge", traces the same path for the server
 # (§21.9 P10): its sweeps and hop rounds come in over the agent stream.
+# "dest2", the same path, is traced on alert (§21.9 P12): its alert
+# "always" raises on the first round, which starts the trace and pins it.
 start_sim HOPS=5 LOSSY=3 LOSS=0.3 FORWARD_LOSS=0 HOP_DELAY_MS=2 SEED=3 ECMP_HOP=2 SWITCH_FROM=3
 # nobody needs to reach the data directory inside mktemp's 0700 folder.
 chmod 755 "$OUT"
@@ -158,6 +160,7 @@ data_dir = "$OUT/data"
 vantage = "home"
 listen_ui = "127.0.0.1:$UI_PORT"
 listen_agents = "127.0.0.1:$AGENT_PORT"
+anonymous = true
 
 [defaults]
 step = "60s"
@@ -167,6 +170,12 @@ pings = 5
 name = "route"
 type = "route_changed"
 hold = "1m"
+
+[[alert]]
+name = "always"
+metric = "median"
+condition = "> 0ms"
+for = "1 rounds"
 
 [[group]]
 name = "lab"
@@ -180,9 +189,24 @@ alerts = ["route"]
   trace_interval = "500ms"
   trace_step = "10s"
   max_ttl = 8
+
+[[group]]
+name = "lab2"
+alerts = ["always"]
+
+  [[group.target]]
+  name = "dest2"
+  host = "198.51.100.10"
+  step = "10s"
+  trace = "on_alert"
+  trace_interval = "500ms"
+  trace_step = "10s"
+  trace_hold = "20s"
+  max_ttl = 8
 EOF
 as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all "$@"; }
 TOKEN=$(as_nobody "$BIN" ctl agent add edge -c "$OUT/server.toml" | grep -o 'rlt1-[^ ]*')
+echo lab-password | as_nobody "$BIN" ctl user add op --role operator --password-stdin -c "$OUT/server.toml" > /dev/null || status=1
 printf 'server = "127.0.0.1:%d"\ndata_dir = "%s/agent"\n' "$AGENT_PORT" "$OUT" > "$OUT/agent.toml"
 # Started directly (not through as_nobody), so $! is the process itself.
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
@@ -226,6 +250,44 @@ if fail:
 print(f"PASS path API from {vantage} ({r['sweeps']} sweeps, hop 3 loss {hops[2]['loss_pct']:.1f} %)")
 APIEOF
 done
+# The on_alert trace: started by its alert within a step and an interval,
+# with sweeps, a pin still open, and "Trace now" for operators only.
+python3 - "$UI_PORT" <<'ALERTEOF' || status=1
+import base64, json, sys, urllib.error, urllib.request
+base = f"http://127.0.0.1:{sys.argv[1]}/api/v1"
+get = lambda path: json.load(urllib.request.urlopen(base + path, timeout=10))
+fail = []
+ev = get("/events?target=dest2&limit=500")["events"]
+raised = [e for e in ev if e["kind"] == "alert_raised" and e.get("rule") == "always"]
+started = [e for e in ev if e["kind"] == "trace_started"]
+if len(raised) != 1 or len(started) != 1:
+    fail.append(f"{len(raised)} raises and {len(started)} trace starts, want 1 each")
+elif not 0 <= started[0]["t"] - raised[0]["t"] <= 10_000 + 1_000:
+    fail.append(f"trace started {started[0]['t'] - raised[0]['t']} ms after the alert's round")
+r = get("/paths/dest2?range=3h")
+if r["trace"]["mode"] != "on_alert" or not r["trace"].get("running"):
+    fail.append(f"trace {r['trace']}")
+if r["sweeps"] < 10 or [h["ttl"] for h in r["hops"]] != [1, 2, 3, 4, 5]:
+    fail.append(f"{r['sweeps']} sweeps, hops {[h['ttl'] for h in r['hops']]}")
+pins = get("/pinned?target=dest2")["pinned"]
+if len(pins) != 1 or pins[0]["rule"] != "always" or pins[0]["to_ms"] is not None:
+    fail.append(f"pins {pins}")
+def post(target, auth):
+    req = urllib.request.Request(f"{base}/paths/{target}/trace-now", method="POST", data=b"")
+    if auth:
+        req.add_header("Authorization", "Basic " + base64.b64encode(b"op:lab-password").decode())
+    try:
+        return urllib.request.urlopen(req, timeout=10).status
+    except urllib.error.HTTPError as e:
+        return e.code
+codes = (post("dest2", True), post("dest2", False), post("dest", True))
+if codes != (200, 403, 409):
+    fail.append(f"trace-now answered {codes}, want (200, 403, 409)")
+if fail:
+    print("FAIL on_alert trace: " + "; ".join(fail))
+    sys.exit(1)
+print(f"PASS on_alert trace ({started[0]['t'] - raised[0]['t']} ms after the alert's round, {r['sweeps']} sweeps, pin {pins[0]['id']})")
+ALERTEOF
 # Switch the route: one route_changed within 3 sweeps (1.5 s) with the
 # right diff, its alert, and no change before it from hop 2's ECMP.
 SWITCH_MS=$(date +%s%3N)

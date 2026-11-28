@@ -52,6 +52,14 @@ pub enum EventKind {
     RouteChanged,
     /// A trace's AS path changed; `from` and `to` are the AS paths.
     AsPathChanged,
+    /// An on_alert trace started (§21.9 P12): for an alert (`rule`), or
+    /// by hand ("Trace now").
+    TraceStarted,
+    /// An on_alert trace stopped; `since` is when it started.
+    TraceStopped,
+    /// An on_alert trace was not started: over `max_trace_targets` or
+    /// `max_pps` (P11).
+    TraceSkipped,
     /// A kind written by a newer version.
     #[serde(other)]
     Unknown,
@@ -74,6 +82,9 @@ impl EventKind {
             EventKind::AgentRoundsLost => "agent_rounds_lost",
             EventKind::RouteChanged => "route_changed",
             EventKind::AsPathChanged => "as_path_changed",
+            EventKind::TraceStarted => "trace_started",
+            EventKind::TraceStopped => "trace_stopped",
+            EventKind::TraceSkipped => "trace_skipped",
             EventKind::Unknown => "unknown",
         }
     }

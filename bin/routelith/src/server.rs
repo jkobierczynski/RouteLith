@@ -208,6 +208,8 @@ pub(crate) async fn serve(
     };
     let mut trace_jobs = Vec::with_capacity(traces.len());
     let mut trace_infos = Vec::with_capacity(traces.len());
+    // Every trace, for pinned captures; own on_alert ones with their job.
+    let mut capture_entries = Vec::with_capacity(traces.len());
     // Agents' traces (§21.9 P10), by agent.
     let mut agent_traces: HashMap<String, Vec<rl_fed::pb::TraceAssignment>> = HashMap::new();
     let mut hop_steps = Vec::new();
@@ -218,7 +220,20 @@ pub(crate) async fn serve(
         let step_ms = u64::try_from(t.cfg.step.as_millis()).unwrap_or(u64::MAX);
         hop_steps.extend(mine[1..].iter().map(|&id| (id, step_ms)));
         trace_infos.push(trace_info(t, mine));
+        let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+        let mut entry = crate::capture::Entry {
+            raw_series: mine[0],
+            vantage: t.vantage.clone(),
+            target: t.target.clone(),
+            family: t.family.as_str().to_string(),
+            job: None,
+            step_ms: ms(t.cfg.step),
+            hold_ms: ms(t.cfg.hold),
+            #[allow(clippy::cast_precision_loss)]
+            pps: t.cfg.probes_per_day() as f64 / 86_400.0,
+        };
         if t.vantage != cfg.server.vantage {
+            capture_entries.push(entry);
             let spec = rl_fed::assign::TraceSpec {
                 host: t.host.clone(),
                 family: t.family,
@@ -229,7 +244,7 @@ pub(crate) async fn serve(
             );
             continue;
         }
-        trace_jobs.push(rl_sched::TraceJob {
+        let job = rl_sched::TraceJob {
             hop_series: mine[1..].to_vec(),
             raw_series: mine[0],
             vantage: cfg.server.vantage.clone(),
@@ -238,8 +253,15 @@ pub(crate) async fn serve(
             family: t.family,
             v6_usable: usable[1],
             cfg: t.cfg,
-        });
+        };
+        if t.cfg.mode == config::TraceMode::OnAlert {
+            entry.job = Some(job);
+        } else {
+            trace_jobs.push(job);
+        }
+        capture_entries.push(entry);
     }
+    let on_alert = capture_entries.iter().filter(|e| e.job.is_some()).count();
     if let Err(e) = writer.set_steps(&hop_steps) {
         eprintln!("routelith server: cannot record series steps: {e}");
         return ExitCode::from(2);
@@ -380,7 +402,28 @@ pub(crate) async fn serve(
             return ExitCode::from(2);
         }
     };
+    let mut alerting = alerting;
     let board = alerting.board.clone();
+    // On-alert traces and pinned captures (§21.9 P11, P12).
+    #[allow(clippy::cast_precision_loss)]
+    let budget = crate::capture::Budget {
+        max_traces: cfg.server.max_trace_targets,
+        continuous: u32::try_from(trace_jobs.len()).unwrap_or(u32::MAX),
+        max_pps: f64::from(cfg.server.max_pps),
+        base_pps: plans[..local_n]
+            .iter()
+            .map(|p| f64::from(p.schedule.pings) / p.schedule.step.as_secs_f64().max(1.0))
+            .sum::<f64>()
+            + trace_jobs
+                .iter()
+                .map(|j| j.cfg.probes_per_day() as f64 / 86_400.0)
+                .sum::<f64>(),
+    };
+    let captures = Arc::new(crate::capture::Captures::new(
+        &cfg.server.data_dir,
+        capture_entries,
+        budget,
+    ));
     let output_stats = alerting.outputs.stats();
 
     let latest = Arc::new(Latest::default());
@@ -446,18 +489,35 @@ pub(crate) async fn serve(
                 enricher: Some(enricher.clone()),
                 paths: path_board.clone(),
                 prometheus_hops: cfg.server.prometheus_hops,
+                captures: Some(captures.clone() as Arc<dyn rl_web::captures::Captures>),
             };
             Some((addr, listener, rl_web::router(Arc::new(state)), tls, auth))
         }
     };
 
     let (tx, rx) = mpsc::sync_channel::<Input>(QUEUE);
+    {
+        let (sink_tx, sweep_tx, event_tx) = (tx.clone(), tx.clone(), tx.clone());
+        captures.connect(crate::capture::Senders {
+            open: Arc::new(|addr| rl_path::open(addr).map_err(|e| e.to_string())),
+            sink: Arc::new(move |c| sink_tx.try_send(Input::Local(c)).is_ok()),
+            sweeps: Arc::new(move |series, s| {
+                sweep_tx
+                    .try_send(Input::Sweep {
+                        series,
+                        record: rl_path::report::record_of(&s),
+                    })
+                    .is_ok()
+            }),
+            event: Arc::new(move |e| event_tx.try_send(Input::Event(e)).is_ok()),
+        });
+    }
+    alerting.set_captures(captures.clone());
     // Tells the main loop when the store thread ends early (after an error).
     let (store_done_tx, mut store_done) = tokio::sync::oneshot::channel::<()>();
     let store_latest = latest.clone();
     let shared_counters = store_stats.clone();
     let store = std::thread::spawn(move || {
-        let mut alerting = alerting;
         let r = store_loop(
             Store {
                 writer,
@@ -506,6 +566,17 @@ pub(crate) async fn serve(
     let (stop_tx, stop_rx) = watch::channel(false);
     let asn_refresh = (web.is_some() && enricher.asn.is_some())
         .then(|| tokio::spawn(refresh_asn_db(enricher.clone(), stop_rx.clone())));
+    let capture_tick = {
+        let c = captures.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(crate::capture::TICK);
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                t.tick().await;
+                c.tick(now_ms()).await;
+            }
+        })
+    };
     let mut jobs = tokio::task::JoinSet::new();
     let local_ids: Vec<u64> = ids[..local_n].to_vec();
     for ((plan, series), probe) in plans
@@ -585,6 +656,10 @@ pub(crate) async fn serve(
             0 => String::new(),
             1 => ", tracing 1 path".to_string(),
             n => format!(", tracing {n} paths"),
+        } + &match on_alert {
+            0 => String::new(),
+            1 => ", 1 more on alert".to_string(),
+            n => format!(", {n} more on alert"),
         },
         cfg.server.data_dir.display()
     );
@@ -653,6 +728,9 @@ pub(crate) async fn serve(
 
     eprintln!("routelith server: stopping");
     let _ = stop_tx.send(true);
+    capture_tick.abort();
+    // Its traces hold store senders.
+    captures.shutdown().await;
     if let Some((a, events)) = agents {
         a.shutdown();
         // It holds a store sender: the store ends only once it is gone.
@@ -944,14 +1022,15 @@ impl TracePlan {
     }
 }
 
-/// The continuous traces, a `both` target once per family: this vantage's
-/// first (its budget is checked with the configuration), then each
-/// agent's (§21.9 P10), whose targets past `max_trace_targets` are not
-/// traced. `on_alert` traces start with alerts (a later step).
+/// The traces, a `both` target once per family: this vantage's first,
+/// continuous and on_alert (its budget is checked with the configuration;
+/// on_alert traces start with alerts, §21.9 P12), then each agent's
+/// continuous ones (§21.9 P10), whose targets past `max_trace_targets`
+/// are not traced.
 fn trace_plans(cfg: &Config, agents: &[String]) -> Vec<TracePlan> {
     let mut out = Vec::new();
     let mut add = |vantage: &str, t: &config::TargetConfig| {
-        let Some(tc) = t.trace.filter(|c| c.mode == config::TraceMode::Continuous) else {
+        let Some(tc) = t.trace else {
             return;
         };
         let families: &[Family] = match t.family {
@@ -980,11 +1059,18 @@ fn trace_plans(cfg: &Config, agents: &[String]) -> Vec<TracePlan> {
             .agent_targets
             .iter()
             .filter(|t| t.measured_by(agent, &cfg.server.vantage))
-            .filter(|t| {
-                t.trace
-                    .is_some_and(|c| c.mode == config::TraceMode::Continuous)
-            })
+            .filter(|t| t.trace.is_some())
         {
+            if t.trace
+                .is_some_and(|c| c.mode == config::TraceMode::OnAlert)
+            {
+                eprintln!(
+                    "routelith server: warning: agent {agent}: target {:?} is not traced: \
+                     agents do not run trace = \"on_alert\" yet",
+                    t.id
+                );
+                continue;
+            }
             if traced >= cfg.server.max_trace_targets {
                 eprintln!(
                     "routelith server: warning: agent {agent}: target {:?} is not traced, \
@@ -1058,6 +1144,7 @@ fn trace_info(t: &TracePlan, ids: &[u64]) -> rl_web::TraceInfo {
         interval_ms: ms(t.cfg.interval),
         step_ms: ms(t.cfg.step),
         max_ttl: t.cfg.max_ttl,
+        hold_ms: ms(t.cfg.hold),
         raw_series: ids[0],
         hops: keys[1..]
             .iter()

@@ -35,6 +35,9 @@ pub fn event_id(kind: EventKind) -> (u32, Level) {
         EventKind::AgentRoundsLost => (2006, Level::Warning),
         EventKind::RouteChanged => (1100, Level::Information),
         EventKind::AsPathChanged => (1101, Level::Warning),
+        EventKind::TraceStarted => (1102, Level::Information),
+        EventKind::TraceStopped => (1103, Level::Information),
+        EventKind::TraceSkipped => (1104, Level::Warning),
         EventKind::Unknown => (3099, Level::Information),
     }
 }
