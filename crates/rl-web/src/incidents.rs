@@ -305,7 +305,7 @@ pub fn build(
         let mut targets: Vec<String> = inc.alerts.iter().map(|a| a.target.clone()).collect();
         targets.sort();
         targets.dedup();
-        // The timeline: the alerts, address changes of the targets, and
+        // The timeline: the alerts, address and route changes of the targets, and
         // the server's own stops and starts meanwhile.
         let mut tl: Vec<Entry> = Vec::new();
         tl.push(Entry {
@@ -324,7 +324,10 @@ pub fn build(
                             && (e.t == a.raised || Some(e.t) == a.cleared)
                     })
                 }
-                EventKind::IpChanged => mine && within,
+                // A new route during the incident belongs to its story.
+                EventKind::IpChanged | EventKind::RouteChanged | EventKind::AsPathChanged => {
+                    mine && within
+                }
                 EventKind::ServerStarted | EventKind::ServerStopped => within,
                 // An agent's outage only matters to its own series' incidents;
                 // the timeline is per target, so these stay out.

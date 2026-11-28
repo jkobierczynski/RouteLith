@@ -410,6 +410,8 @@ pub(crate) fn title(e: &Event) -> String {
         EventKind::AgentClockSkew => "agent clock off",
         EventKind::AgentClockOk => "agent clock back in line",
         EventKind::AgentRoundsLost => "agent rounds lost",
+        EventKind::RouteChanged => "route changed",
+        EventKind::AsPathChanged => "AS path changed",
         EventKind::Unknown => "event",
     };
     let rule = e

@@ -11,10 +11,13 @@
 #   - 30 % loss on hop 3 only (a router that rate-limits its ICMP), and
 #     20 % loss from hop 3 on (loss on the link), each within 5 points
 #   - each hop's median RTT within 0.5 ms of its configured delay
-# Then `routelith server` traces the rate-limited path continuously, the
-# path API answers while it runs (each hop labelled "documentation"), and
-# `ctl report path` reads its hop series and raw sweeps back: 30 % loss on
-# hop 3's series only (§21.10 "Hop series"), every sweep kept.
+# Then `routelith server` traces the rate-limited path continuously, with
+# hop 2 load-balanced over two routers. The path API answers while it runs
+# (each hop labelled "documentation", both routers at hop 2); switching the
+# route from hop 3 on gives one route_changed event within 3 sweeps with
+# the right diff, and its alert, and the ECMP hop none (§21.10 "Route
+# change"). `ctl report path` reads the hop series and raw sweeps back:
+# 30 % loss on hop 3's series only (§21.10 "Hop series"), every sweep kept.
 # The fake path's random loss is seeded, so a run is repeatable.
 #
 # Works where veth and netem are missing (the cloud sandbox), as long as
@@ -125,8 +128,10 @@ for fam in $FAMILIES; do
     check "ipv$fam lossy link" "$OUT/link-$fam.json" 5 "0 0 0 20 20" "$dest" "$RTT_TOL_MS" 2 || status=1
 done
 
-# The server: a continuous trace at 0.5 s with 10 s hop rounds.
-start_sim HOPS=5 LOSSY=3 LOSS=0.3 FORWARD_LOSS=0 HOP_DELAY_MS=2 SEED=3
+# The server: a continuous trace at 0.5 s with 10 s hop rounds, hop 2
+# load-balanced over two routers; 20 s before the end the route switches
+# from hop 3 on.
+start_sim HOPS=5 LOSSY=3 LOSS=0.3 FORWARD_LOSS=0 HOP_DELAY_MS=2 SEED=3 ECMP_HOP=2 SWITCH_FROM=3
 # nobody needs to reach the data directory inside mktemp's 0700 folder.
 chmod 755 "$OUT"
 mkdir "$OUT/data"
@@ -140,8 +145,14 @@ listen_ui = "127.0.0.1:$UI_PORT"
 step = "60s"
 pings = 5
 
+[[alert]]
+name = "route"
+type = "route_changed"
+hold = "1m"
+
 [[group]]
 name = "lab"
+alerts = ["route"]
 
   [[group.target]]
   name = "dest"
@@ -154,9 +165,10 @@ EOF
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
     "$BIN" server -c "$OUT/server.toml" --stats-interval 0 2> "$OUT/server.log" &
 SERVER=$!
-sleep "$SERVER_SECS"
+sleep $((SERVER_SECS - 20))
 # The path API while the server runs: the same hops, each labelled
-# "documentation" (the lab's addresses are RFC 5737 ones).
+# "documentation" (the lab's addresses are RFC 5737 ones), and both of
+# hop 2's routers.
 python3 - "$UI_PORT" <<'APIEOF' || status=1
 import json, sys, urllib.request
 url = f"http://127.0.0.1:{sys.argv[1]}/api/v1/paths/dest?range=3h"
@@ -171,6 +183,9 @@ for h in hops:
         fail.append(f"hop {h['ttl']}: classes {classes}")
     if "series" not in h:
         fail.append(f"hop {h['ttl']}: no hop series id")
+ecmp = sorted(x["addr"] for x in hops[1]["responders"])
+if ecmp != ["192.0.2.102", "192.0.2.2"]:
+    fail.append(f"hop 2 responders {ecmp}, want 192.0.2.2 and 192.0.2.102")
 if not hops[-1]["is_dest"]:
     fail.append("the last hop is not the destination")
 if fail:
@@ -178,6 +193,37 @@ if fail:
     sys.exit(1)
 print(f"PASS path API ({r['sweeps']} sweeps, hop 3 loss {hops[2]['loss_pct']:.1f} %)")
 APIEOF
+# Switch the route: one route_changed within 3 sweeps (1.5 s) with the
+# right diff, its alert, and no change before it from hop 2's ECMP.
+SWITCH_MS=$(date +%s%3N)
+kill -USR1 "$SIM"
+sleep 20
+python3 - "$UI_PORT" "$SWITCH_MS" <<'ROUTEEOF' || status=1
+import json, sys, urllib.request
+base = f"http://127.0.0.1:{sys.argv[1]}/api/v1"
+switch = int(sys.argv[2])
+ev = json.load(urllib.request.urlopen(f"{base}/events?target=dest&limit=500", timeout=10))["events"]
+fail = []
+routes = [e for e in ev if e["kind"] == "route_changed"]
+want = "hop 3: 192.0.2.3 -> 192.0.2.53; hop 4: 192.0.2.4 -> 192.0.2.54"
+if len(routes) != 1:
+    fail.append(f"{len(routes)} route_changed events, want 1: {[e['message'] for e in routes]}")
+else:
+    e = routes[0]
+    if not switch - 1000 <= e["t"] <= switch + 3000:
+        fail.append(f"route_changed at {e['t'] - switch} ms after the switch")
+    if want not in e["message"]:
+        fail.append(f"diff {e['message']!r}, want {want!r}")
+if not any(e["kind"] == "alert_raised" and e.get("rule") == "route" for e in ev):
+    fail.append("no alert_raised for the route rule")
+v = json.load(urllib.request.urlopen(f"{base}/paths/dest/versions", timeout=10))["versions"]
+if len(v) != 2 or v[0]["hops"][1] != ["192.0.2.2", "192.0.2.102"] or not v[1]["current"]:
+    fail.append(f"versions {[(x['version'], x['hops']) for x in v]}")
+if fail:
+    print("FAIL route change: " + "; ".join(fail))
+    sys.exit(1)
+print(f"PASS route change ({routes[0]['t'] - switch} ms after the switch: {want})")
+ROUTEEOF
 kill -INT "$SERVER" 2>/dev/null || true
 if ! wait "$SERVER"; then
     echo "FAIL server exited with an error"
@@ -200,10 +246,13 @@ for h in hops[:5]:
     w = want[h["ttl"] - 1]
     if abs(h["loss_pct"] - w) > 5:
         fail.append(f"hop {h['ttl']}: loss {h['loss_pct']:.1f} %, want {w} % +- 5")
-    addrs = [x["addr"] for x in h["responders"]]
-    exp = "198.51.100.10" if h["ttl"] == 5 else f"192.0.2.{h['ttl']}"
-    if addrs != [exp]:
-        fail.append(f"hop {h['ttl']}: responders {addrs}, want [{exp}]")
+    addrs = sorted(x["addr"] for x in h["responders"])
+    t = h["ttl"]
+    # Hop 2 is load-balanced; hops 3 and 4 switched routers.
+    exp = {1: ["192.0.2.1"], 2: ["192.0.2.102", "192.0.2.2"], 3: ["192.0.2.3", "192.0.2.53"],
+           4: ["192.0.2.4", "192.0.2.54"], 5: ["198.51.100.10"]}[t]
+    if addrs != exp:
+        fail.append(f"hop {t}: responders {addrs}, want {exp}")
     med = (h["median_us"] or 0) / 1000
     print(f"  server hop {h['ttl']}: {','.join(addrs)} loss {h['loss_pct']:5.1f} % "
           f"of {h['sent']} median {med:.3f} ms")

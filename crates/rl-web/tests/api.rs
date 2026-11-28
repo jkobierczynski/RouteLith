@@ -109,6 +109,55 @@ fn add_trace(dir: &std::path::Path, w: &mut Writer) -> rl_web::TraceInfo {
     }
 }
 
+/// Two stored path versions of `web`; the board has the second, seen
+/// since.
+fn path_board(dir: &std::path::Path, raw: u64) -> Arc<rl_web::PathBoard> {
+    use rl_path::version::{HopHealth, PathVersion, save_versions};
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let v = |version, first_ms, last_ms, gw| PathVersion {
+        version,
+        first_ms,
+        last_ms,
+        hops: vec![vec![ip(gw)], vec![ip("1.1.1.1")]],
+        complete: true,
+    };
+    let v2 = v(2, T0 - 60_000, T0 - 2500, "192.168.1.1");
+    save_versions(
+        dir,
+        raw,
+        &[v(1, T0 - 3_600_000, T0 - 62_500, "192.168.1.2"), v2.clone()],
+    )
+    .unwrap();
+    let board = Arc::new(rl_web::PathBoard::default());
+    board.set(
+        raw,
+        rl_web::PathStatus {
+            current: Some(PathVersion {
+                last_ms: T0 + 57_500,
+                ..v2
+            }),
+            changes: 1,
+            first_loss_hop: 2,
+            hops: vec![
+                HopHealth {
+                    ttl: 1,
+                    sent: 20,
+                    loss_ratio: 0.0,
+                    median_us: Some(500),
+                },
+                HopHealth {
+                    ttl: 2,
+                    sent: 20,
+                    loss_ratio: 0.25,
+                    median_us: Some(9000),
+                },
+            ],
+            as_path: vec![13335],
+        },
+    );
+    board
+}
+
 /// Names from a table and AS 13335 for 1.0.0.0/8, as an iptoasn file.
 fn enricher(dir: &std::path::Path) -> Arc<rl_path::enrich::Enricher> {
     use rl_path::enrich::{AsnSource, Enricher, Rdns};
@@ -146,6 +195,7 @@ fn fixture() -> Fixture {
         .unwrap();
     }
     let trace = add_trace(dir.path(), &mut w);
+    let paths = path_board(dir.path(), trace.raw_series);
     let hop_ids = trace.hops.iter().map(|h| h.id).collect();
     w.sync().unwrap();
     // The writer stays open, as in the server: reads see the WAL.
@@ -308,6 +358,8 @@ fn fixture() -> Fixture {
         agents: None,
         traces: vec![trace],
         enricher: Some(enricher(dir.path())),
+        paths,
+        prometheus_hops: true,
     };
     Fixture {
         _dir: dir,
@@ -852,4 +904,35 @@ async fn paths_give_the_hop_table_with_names_and_as_numbers() {
     }
     let (st, _, _) = get(&f.router, "/api/v1/paths/web?from=5&to=1").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn path_versions_and_metrics() {
+    let f = fixture();
+    let (st, _, body) = get(&f.router, "/api/v1/paths/web/versions").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v = json(&body);
+    let list = v["versions"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["version"], 1);
+    assert_eq!(list[0]["current"], false);
+    assert_eq!(list[0]["hops"][0], serde_json::json!(["192.168.1.2"]));
+    // The newest sweep comes from the board, not the file.
+    assert_eq!(list[1]["last_ms"], T0 + 57_500);
+    assert_eq!(list[1]["current"], true);
+    assert_eq!(list[1]["as_path"], serde_json::json!([13335]));
+    let (st, _, _) = get(&f.router, "/api/v1/paths/nope/versions").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (_, _, body) = get(&f.router, "/metrics").await;
+    let labels = "vantage=\"home\",target=\"web\",family=\"v4\",group=\"net\"";
+    for line in [
+        format!("routelith_path_hops{{{labels}}} 2"),
+        format!("routelith_path_changes_total{{{labels}}} 1"),
+        format!("routelith_path_first_loss_hop{{{labels}}} 2"),
+        format!("routelith_path_hop_loss_ratio{{{labels},ttl=\"2\"}} 0.25"),
+        format!("routelith_path_hop_rtt_seconds{{{labels},ttl=\"2\"}} 0.009"),
+    ] {
+        assert!(body.lines().any(|l| l == line), "missing {line}");
+    }
 }

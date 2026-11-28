@@ -1679,6 +1679,7 @@ dependencies = [
  "rl-store",
  "rl-sys",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

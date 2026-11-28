@@ -12,6 +12,7 @@ mod check;
 mod health;
 mod import;
 mod pathreport;
+mod pathwatch;
 mod render;
 mod report;
 mod server;
@@ -240,9 +241,10 @@ mod tests {
                     assert_eq!(at, b.len());
                 }
             }
-            assert_eq!(ids, 300);
+            assert_eq!(ids, 400);
             assert!(RANGES.iter().any(|&(l, h)| (l..=h).contains(&1000)));
             assert!(RANGES.iter().any(|&(l, h)| (l..=h).contains(&3001)));
+            assert!(RANGES.iter().any(|&(l, h)| (l..=h).contains(&1101)));
         }
     }
 }

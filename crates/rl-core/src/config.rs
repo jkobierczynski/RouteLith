@@ -161,6 +161,9 @@ pub struct ServerConfig {
     /// gives trace hops their AS number and owner (§21.9 P9); `None`
     /// unless set.
     pub asn_db: Option<PathBuf>,
+    /// Also give `/metrics` each trace hop's loss and RTT (§21.9 P16);
+    /// off, as it is a series per TTL.
+    pub prometheus_hops: bool,
 }
 
 /// PEM files for TLS on the web UI.
@@ -770,6 +773,8 @@ struct RawAlert {
     #[serde(rename = "type")]
     type_: Option<Spanned<String>>,
     pattern: Option<Spanned<Vec<String>>>,
+    /// Path change rules: how long the new path must hold to clear.
+    hold: Option<Spanned<String>>,
     /// Correlation (§21.7 G13): vantages that must match at once.
     min_vantages: Option<Spanned<i64>>,
 }
@@ -790,6 +795,7 @@ struct RawServer {
     max_trace_targets: Option<Spanned<i64>>,
     trace_raw_days: Option<Spanned<i64>>,
     asn_db: Option<Spanned<String>>,
+    prometheus_hops: Option<Spanned<bool>>,
 }
 
 /// Settings that cascade. Repeated in each table below because serde's
@@ -1111,6 +1117,25 @@ impl Validator<'_> {
                     t.id
                 ),
             );
+        }
+        // A path change rule needs a trace to watch.
+        for t in targets.iter().filter(|t| t.trace.is_none()) {
+            for name in &t.alerts {
+                let path_rule = alerts
+                    .iter()
+                    .any(|r| &r.name == name && matches!(r.kind, RuleKind::PathChange(_)));
+                if path_rule {
+                    let at = self.line_starts.get(t.line - 1).map_or(0..0, |&o| o..o);
+                    self.warning(
+                        &at,
+                        format!(
+                            "target {:?}: alert {name:?} watches the path, but the target \
+                             has no trace, so it never raises",
+                            t.id
+                        ),
+                    );
+                }
+            }
         }
         // Packets per day as integers (every step divides a day), so a
         // budget that is exactly full is not rejected by float rounding.
@@ -2233,6 +2258,20 @@ impl Validator<'_> {
 
     fn alert_kind(&mut self, a: &RawAlert) -> Option<RuleKind> {
         let name = a.name.get_ref();
+        let path_type = a.type_.as_ref().and_then(|t| match t.get_ref().as_str() {
+            "route_changed" => Some(false),
+            "as_path_changed" => Some(true),
+            _ => None,
+        });
+        if let Some(as_path) = path_type {
+            return self.path_rule(a, as_path);
+        }
+        if let Some(h) = &a.hold {
+            self.error(
+                &h.span(),
+                "hold applies to route_changed and as_path_changed rules only",
+            );
+        }
         if let Some(pattern) = &a.pattern {
             for (key, span) in [
                 ("metric", a.metric.as_ref().map(Spanned::span)),
@@ -2256,7 +2295,10 @@ impl Validator<'_> {
                 Some((t, other)) => {
                     self.error(
                         &t.span(),
-                        format!("unknown alert type {other:?}; use \"loss\" or \"rtt\""),
+                        format!(
+                            "unknown alert type {other:?}; use \"loss\" or \"rtt\" with a \
+                             pattern, or \"route_changed\" or \"as_path_changed\""
+                        ),
                     );
                     return None;
                 }
@@ -2354,6 +2396,49 @@ impl Validator<'_> {
             clear,
             clear_rounds: clear_rounds.unwrap_or(for_rounds),
         }))
+    }
+
+    /// A `route_changed` or `as_path_changed` rule: only `hold` applies.
+    fn path_rule(&mut self, a: &RawAlert, as_path: bool) -> Option<RuleKind> {
+        let mut ok = true;
+        for (key, span) in [
+            ("metric", a.metric.as_ref().map(Spanned::span)),
+            ("condition", a.condition.as_ref().map(Spanned::span)),
+            ("for", a.for_.as_ref().map(Spanned::span)),
+            ("clear", a.clear.as_ref().map(Spanned::span)),
+            ("pattern", a.pattern.as_ref().map(Spanned::span)),
+            ("min_vantages", a.min_vantages.as_ref().map(Spanned::span)),
+        ] {
+            if let Some(span) = span {
+                self.error(
+                    &span,
+                    format!(
+                        "{key} does not apply to a {} rule; it raises when the target's trace \
+                         takes a new path and clears after hold",
+                        if as_path {
+                            "as_path_changed"
+                        } else {
+                            "route_changed"
+                        }
+                    ),
+                );
+                ok = false;
+            }
+        }
+        let hold_ms = match &a.hold {
+            None => alert::DEFAULT_PATH_HOLD_MS,
+            Some(v) => match self.duration("hold", v) {
+                Some(d) if d >= Duration::from_secs(60) && d <= Duration::from_secs(86_400) => {
+                    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+                }
+                Some(_) => {
+                    self.error(&v.span(), "hold must be 1m to 24h");
+                    return None;
+                }
+                None => return None,
+            },
+        };
+        ok.then_some(RuleKind::PathChange(alert::PathChange { as_path, hold_ms }))
     }
 
     /// Check an `alerts` setting's names against the rules, and mark them used.
@@ -2488,6 +2573,7 @@ impl Validator<'_> {
             self.warning(&v.span(), "tls_cert is unused while listen_ui is \"off\"");
         }
         let anonymous = raw.anonymous.as_ref().is_some_and(|v| *v.get_ref());
+        let prometheus_hops = raw.prometheus_hops.as_ref().is_some_and(|v| *v.get_ref());
         let mut count = |v: &Option<Spanned<i64>>, key: &str, max: i64, default: u32| match v {
             None => default,
             Some(v) => match u32::try_from(*v.get_ref()) {
@@ -2526,6 +2612,7 @@ impl Validator<'_> {
             max_trace_targets,
             trace_raw_days,
             asn_db,
+            prometheus_hops,
         })
     }
 
@@ -5419,18 +5506,106 @@ max_ttl = 12
         );
         assert_eq!(c.server.trace_raw_days, DEFAULT_TRACE_RAW_DAYS);
         assert_eq!(c.server.asn_db, None);
+        assert!(!c.server.prometheus_hops);
         let c = parse(&TRACED.replace(
             "max_trace_targets = 2",
-            "max_trace_targets = 2\nasn_db = \"/var/lib/routelith/ip2asn-combined.tsv.gz\"",
+            "max_trace_targets = 2\nprometheus_hops = true\n\
+             asn_db = \"/var/lib/routelith/ip2asn-combined.tsv.gz\"",
         ))
         .config
         .unwrap();
+        assert!(c.server.prometheus_hops);
         assert_eq!(
             c.server.asn_db.as_deref(),
             Some(std::path::Path::new(
                 "/var/lib/routelith/ip2asn-combined.tsv.gz"
             ))
         );
+    }
+
+    #[test]
+    fn path_change_rules_need_a_trace_and_take_only_hold() {
+        let src = r#"
+[server]
+data_dir = "/tmp/rl"
+
+[[alert]]
+name = "route"
+type = "route_changed"
+hold = "5m"
+
+[[alert]]
+name = "asp"
+type = "as_path_changed"
+
+[[group]]
+name = "G"
+alerts = ["route", "asp"]
+
+  [[group.target]]
+  name = "a"
+  host = "192.0.2.1"
+  trace = "continuous"
+
+  [[group.target]]
+  name = "b"
+  host = "192.0.2.2"
+"#;
+        let p = parse(src);
+        let c = p.config.unwrap();
+        assert_eq!(
+            c.alerts[0].kind,
+            RuleKind::PathChange(alert::PathChange {
+                as_path: false,
+                hold_ms: 300_000
+            })
+        );
+        assert_eq!(
+            c.alerts[1].kind,
+            RuleKind::PathChange(alert::PathChange {
+                as_path: true,
+                hold_ms: alert::DEFAULT_PATH_HOLD_MS
+            })
+        );
+        assert_eq!(c.alerts[1].kind_name(), "as_path_changed");
+        assert_eq!(
+            c.alerts[0].summary(),
+            "route changed; clears after 5m on the new one"
+        );
+        let warnings: Vec<String> = p
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .map(|d| d.to_string())
+            .collect();
+        assert!(
+            warnings.iter().any(|w| w.contains(
+                "target \"b\": alert \"route\" watches the path, but the target has no trace"
+            )),
+            "{warnings:?}"
+        );
+        let rule = |body: &str| {
+            errors(&format!(
+                "[server]\ndata_dir = \"/x\"\n[[alert]]\nname = \"r\"\n{body}\n"
+            ))
+        };
+        for (body, want) in [
+            (
+                "type = \"route_changed\"\nmetric = \"loss\"",
+                "metric does not apply to a route_changed rule",
+            ),
+            (
+                "type = \"route_changed\"\nhold = \"30s\"",
+                "hold must be 1m to 24h",
+            ),
+            (
+                "metric = \"loss\"\ncondition = \"> 5%\"\nhold = \"5m\"",
+                "hold applies to route_changed and as_path_changed rules only",
+            ),
+        ] {
+            let e = rule(body);
+            assert!(e.iter().any(|m| m.contains(want)), "{body}: {e:?}");
+        }
     }
 
     #[test]

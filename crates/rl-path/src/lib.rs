@@ -15,6 +15,7 @@ pub mod enrich;
 pub mod report;
 mod stats;
 mod sweep;
+pub mod version;
 
 #[cfg(target_os = "linux")]
 mod linux;

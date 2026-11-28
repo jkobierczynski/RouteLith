@@ -148,6 +148,9 @@ struct RuleState {
     history: VecDeque<PatternValue>,
     /// Whether a round was evaluated since the start.
     observed: bool,
+    /// A path change rule clears from this time on (the last change plus
+    /// its hold).
+    hold_until: i64,
 }
 
 /// One alert over the vantages measuring a target and family, for a rule
@@ -201,6 +204,7 @@ impl Engine {
                     clear_streak: 0,
                     history: VecDeque::new(),
                     observed: false,
+                    hold_until: 0,
                 })
                 .collect();
             if !states.is_empty() {
@@ -296,7 +300,7 @@ impl Engine {
             .flatten()
             .filter_map(|st| match &self.rules[st.rule].kind {
                 RuleKind::Threshold(t) => Some(t.baselines().into_iter().map(|b| (t.metric, b))),
-                RuleKind::Pattern(_) => None,
+                RuleKind::Pattern(_) | RuleKind::PathChange(_) => None,
             })
             .flatten()
             .collect();
@@ -400,7 +404,51 @@ impl Engine {
         };
         st.active = Some((since_ms, value));
         st.clear_streak = 0;
+        if let RuleKind::PathChange(p) = &rules[st.rule].kind {
+            st.hold_until = since_ms.saturating_add(p.hold_ms);
+        }
         true
+    }
+
+    /// The trace of `series`' target took a new path (`as_path`: a new AS
+    /// path) at `t_ms`: raise its path change rules that are not raised,
+    /// and hold all of them `hold` from now. `what` says what changed.
+    pub fn path_change(
+        &mut self,
+        series: u64,
+        as_path: bool,
+        t_ms: i64,
+        version: f64,
+        what: &str,
+    ) -> Vec<Transition> {
+        let mut out = Vec::new();
+        let Some(states) = self.series.get_mut(&series) else {
+            return out;
+        };
+        for st in states {
+            let rule = &self.rules[st.rule];
+            let RuleKind::PathChange(p) = &rule.kind else {
+                continue;
+            };
+            if p.as_path != as_path {
+                continue;
+            }
+            st.hold_until = t_ms.saturating_add(p.hold_ms);
+            if st.active.is_none() {
+                st.active = Some((t_ms, Some(version)));
+                out.push(Transition {
+                    raised: true,
+                    series,
+                    rule: rule.name.clone(),
+                    ts_ms: t_ms,
+                    since_ms: t_ms,
+                    value: Some(version),
+                    message: format!("{} raised: {what}", rule.name),
+                    vantages: Vec::new(),
+                });
+            }
+        }
+        out
     }
 
     /// Feed an older round to fill the pattern history, without raising or
@@ -446,6 +494,7 @@ impl Engine {
                     threshold(st, t, r, &base)
                 }
                 RuleKind::Pattern(p) => pattern(st, p, r),
+                RuleKind::PathChange(p) => path_hold(st, p, r),
             };
             if rule.min_vantages > 1 {
                 // Only whether this vantage matches; the group decides.
@@ -594,6 +643,31 @@ impl Engine {
     }
 }
 
+/// A raised path change alert clears with the first round after its hold.
+fn path_hold(
+    st: &mut RuleState,
+    p: &rl_core::alert::PathChange,
+    r: &RoundValues,
+) -> Option<(bool, i64, Option<f64>, String)> {
+    let (since, value) = st.active?;
+    if r.ts_ms < st.hold_until {
+        return None;
+    }
+    st.active = None;
+    Some((
+        false,
+        since,
+        value,
+        format!(
+            "the {} held for {}",
+            if p.as_path { "AS path" } else { "route" },
+            rl_core::duration::format(std::time::Duration::from_millis(
+                u64::try_from(p.hold_ms).unwrap_or(0)
+            ))
+        ),
+    ))
+}
+
 /// A round's value in a rule's unit, as a correlated alert reports it.
 fn rule_value(kind: &RuleKind, r: &RoundValues) -> Option<f64> {
     match kind {
@@ -602,6 +676,7 @@ fn rule_value(kind: &RuleKind, r: &RoundValues) -> Option<f64> {
             rl_core::alert::PatternType::Loss => r.loss_pct(),
             rl_core::alert::PatternType::Rtt => r.metric(Metric::Median),
         },
+        RuleKind::PathChange(_) => None,
     }
 }
 

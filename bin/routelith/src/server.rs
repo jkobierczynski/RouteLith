@@ -377,6 +377,21 @@ pub(crate) async fn serve(
             .clone()
             .map(rl_path::enrich::AsnSource::new),
     });
+    let path_board = Arc::new(rl_web::PathBoard::default());
+    let path_watch = crate::pathwatch::PathWatch::new(
+        cfg.server.data_dir.clone(),
+        trace_infos
+            .iter()
+            .map(|t| crate::pathwatch::Watch {
+                raw_series: t.raw_series,
+                vantage: t.vantage.clone(),
+                target: t.target.clone(),
+                family: t.family.clone(),
+            })
+            .collect(),
+        Some(enricher.clone()),
+        path_board.clone(),
+    );
     let web = match ui {
         None => None,
         Some((addr, listener, reader, tls, auth)) => {
@@ -410,6 +425,8 @@ pub(crate) async fn serve(
                 parents: crate::report::parents(&cfg),
                 traces: trace_infos,
                 enricher: Some(enricher.clone()),
+                paths: path_board.clone(),
+                prometheus_hops: cfg.server.prometheus_hops,
             };
             Some((addr, listener, rl_web::router(Arc::new(state)), tls, auth))
         }
@@ -426,6 +443,7 @@ pub(crate) async fn serve(
             Store {
                 writer,
                 traces: trace_log,
+                paths: path_watch,
                 hops: hop_ids,
             },
             &rx,
@@ -851,6 +869,8 @@ enum Input {
 struct Store {
     writer: Writer,
     traces: TraceLog,
+    /// Path versions of the traces.
+    paths: crate::pathwatch::PathWatch,
     /// Hop series: stored like any series, but no target alerts.
     hops: std::collections::HashSet<u64>,
 }
@@ -1311,6 +1331,7 @@ fn store_loop(
             "routelith server: store: {late} round(s) were not newer than the last one and were dropped"
         );
     }
+    st.paths.save_dirty();
     let Store {
         writer: w, traces, ..
     } = st;
@@ -1346,7 +1367,11 @@ fn store_rounds(
             Ok(Input::Event(e)) => alerting.event(e),
             Ok(Input::Sweep { series, record }) => {
                 match st.traces.append(series, &record, now_ms()) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        for e in st.paths.sweep(series, &record) {
+                            alerting.event(e);
+                        }
+                    }
                     Err(rl_store::StoreError::InvalidRound(msg)) => {
                         *rejected += 1;
                         if last_invalid.as_deref() != Some(msg) {
@@ -1383,6 +1408,7 @@ fn store_rounds(
             let w = &mut st.writer;
             w.sync()?;
             st.traces.sync()?;
+            st.paths.maintain();
             for done in synced.drain(..) {
                 let _ = done.send(Ok(()));
             }
@@ -2159,6 +2185,12 @@ mod tests {
                 Store {
                     writer: w,
                     traces: TraceLog::open(dir.path(), 7).unwrap(),
+                    paths: crate::pathwatch::PathWatch::new(
+                        dir.path().to_path_buf(),
+                        Vec::new(),
+                        None,
+                        Arc::default(),
+                    ),
                     hops: Default::default(),
                 },
                 &rx,

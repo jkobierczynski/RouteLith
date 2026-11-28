@@ -15,6 +15,7 @@ data_dir = "/var/lib/routelith"
 # max_trace_targets = 50  # most continuous traces from this vantage
 # trace_raw_days = 7      # days every sweep of a trace is kept
 # asn_db = "/var/lib/routelith/ip2asn-combined.tsv.gz"  # iptoasn.com file: AS numbers of trace hops
+# prometheus_hops = false  # /metrics: loss and RTT of every trace hop too
 
 # Settings here apply to every target unless a group or target overrides them.
 [defaults]
@@ -69,6 +70,14 @@ metric    = "median"
 condition = "> baseline_p50_7d * 2 + 5ms"
 for       = "3 rounds"
 
+# A traced target's route: raised when its trace takes a new path, cleared
+# once the new one held for hold. "as_path_changed" watches the AS numbers
+# only (needs asn_db). Uncomment and add it to a traced target's alerts.
+# [[alert]]
+# name = "route"
+# type = "route_changed"
+# hold = "10m"
+
 # Alerts raised in a silence are logged and shown, but marked as not to be
 # sent; so is the clear of one raised before the silence began. Operators
 # add one-off silences in the web UI too (kept in silences.json in the
@@ -96,7 +105,8 @@ percentile   = 95
 # Events sent on as they happen. Each output has its own queue and thread,
 # so one that is down never slows the others or the store. Filters (all
 # optional): events (alert_raised, alert_cleared, ip_changed,
-# server_started, server_stopped), targets, groups, alerts. Silenced and
+# route_changed, as_path_changed, server_started, server_stopped), targets,
+# groups, alerts. Silenced and
 # suppressed alerts are not sent unless quiet = true. Uncomment to use.
 # [[output]]
 # name      = "siem"
