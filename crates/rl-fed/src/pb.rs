@@ -70,14 +70,15 @@ pub struct Hello {
     #[prost(uint64, tag = "4")]
     pub acked_seq: u64,
     /// What the agent can measure (§21.7 G10): "icmp4", "icmp6", "tcp",
-    /// "dns", "http", and "trace" for an agent that runs traces (§21.9 P10).
+    /// "dns", "http", "trace" for an agent that runs traces (§21.9 P10), and
+    /// "trace_on_alert" for one that runs on_alert traces when told (P12).
     /// The server does not assign it the rest.
     #[prost(string, repeated, tag = "5")]
     pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerMessage {
-    #[prost(oneof = "server_message::Msg", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "server_message::Msg", tags = "1, 2, 3, 4, 5")]
     pub msg: ::core::option::Option<server_message::Msg>,
 }
 /// Nested message and enum types in `ServerMessage`.
@@ -92,6 +93,8 @@ pub mod server_message {
         Ack(super::Ack),
         #[prost(message, tag = "4")]
         Clock(super::ClockProbe),
+        #[prost(message, tag = "5")]
+        TraceRun(super::TraceRun),
     }
 }
 /// Answer to Hello.
@@ -294,6 +297,16 @@ pub struct HttpSummary {
     pub total_us: ::core::option::Option<u32>,
     #[prost(int64, optional, tag = "5")]
     pub cert_not_after_s: ::core::option::Option<i64>,
+}
+/// Run an on_alert trace of the snapshot (§21.9 P12) for `for_ms` from now,
+/// or stop it now with 0. The server renews it every minute while it should
+/// run, so an agent that loses the server stops within the lease.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TraceRun {
+    #[prost(uint64, tag = "1")]
+    pub raw_series: u64,
+    #[prost(uint32, tag = "2")]
+    pub for_ms: u32,
 }
 /// Rounds up to this seq are stored and synced to disk; the agent may
 /// forget them.

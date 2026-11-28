@@ -61,7 +61,8 @@ message Hello {
   // The highest seq the agent has an Ack for.
   uint64 acked_seq = 4;
   // What the agent can measure (§21.7 G10): "icmp4", "icmp6", "tcp",
-  // "dns", "http", and "trace" for an agent that runs traces (§21.9 P10).
+  // "dns", "http", "trace" for an agent that runs traces (§21.9 P10), and
+  // "trace_on_alert" for one that runs on_alert traces when told (P12).
   // The server does not assign it the rest.
   repeated string capabilities = 5;
 }
@@ -72,6 +73,7 @@ message ServerMessage {
     ConfigSnapshot config = 2;
     Ack ack = 3;
     ClockProbe clock = 4;
+    TraceRun trace_run = 5;
   }
 }
 
@@ -199,6 +201,14 @@ message HttpSummary {
   optional uint32 ttfb_us = 3;
   optional uint32 total_us = 4;
   optional int64 cert_not_after_s = 5;
+}
+
+// Run an on_alert trace of the snapshot (§21.9 P12) for `for_ms` from now,
+// or stop it now with 0. The server renews it every minute while it should
+// run, so an agent that loses the server stops within the lease.
+message TraceRun {
+  uint64 raw_series = 1;
+  uint32 for_ms = 2;
 }
 
 // Rounds up to this seq are stored and synced to disk; the agent may

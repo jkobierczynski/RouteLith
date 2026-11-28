@@ -147,8 +147,9 @@ done
 # load-balanced over two routers; 20 s before the end the route switches
 # from hop 3 on. An agent, "edge", traces the same path for the server
 # (§21.9 P10): its sweeps and hop rounds come in over the agent stream.
-# "dest2", the same path, is traced on alert (§21.9 P12): its alert
-# "always" raises on the first round, which starts the trace and pins it.
+# "dest2", the same path, is traced on alert (§21.9 P12) from both: its
+# alert "always" raises on the first round, which starts the trace (the
+# agent's when the server tells it) and pins it.
 start_sim HOPS=5 LOSSY=3 LOSS=0.3 FORWARD_LOSS=0 HOP_DELAY_MS=2 SEED=3 ECMP_HOP=2 SWITCH_FROM=3
 # nobody needs to reach the data directory inside mktemp's 0700 folder.
 chmod 755 "$OUT"
@@ -192,6 +193,7 @@ alerts = ["route"]
 
 [[group]]
 name = "lab2"
+vantages = ["home", "edge"]
 alerts = ["always"]
 
   [[group.target]]
@@ -250,43 +252,49 @@ if fail:
 print(f"PASS path API from {vantage} ({r['sweeps']} sweeps, hop 3 loss {hops[2]['loss_pct']:.1f} %)")
 APIEOF
 done
-# The on_alert trace: started by its alert within a step and an interval,
-# with sweeps, a pin still open, and "Trace now" for operators only.
+# The on_alert trace from each vantage: started by its alert within a
+# step and an interval, with sweeps, a pin still open, and "Trace now" for
+# operators only.
 python3 - "$UI_PORT" <<'ALERTEOF' || status=1
 import base64, json, sys, urllib.error, urllib.request
 base = f"http://127.0.0.1:{sys.argv[1]}/api/v1"
 get = lambda path: json.load(urllib.request.urlopen(base + path, timeout=10))
-fail = []
-ev = get("/events?target=dest2&limit=500")["events"]
-raised = [e for e in ev if e["kind"] == "alert_raised" and e.get("rule") == "always"]
-started = [e for e in ev if e["kind"] == "trace_started"]
-if len(raised) != 1 or len(started) != 1:
-    fail.append(f"{len(raised)} raises and {len(started)} trace starts, want 1 each")
-elif not 0 <= started[0]["t"] - raised[0]["t"] <= 10_000 + 1_000:
-    fail.append(f"trace started {started[0]['t'] - raised[0]['t']} ms after the alert's round")
-r = get("/paths/dest2?range=3h")
-if r["trace"]["mode"] != "on_alert" or not r["trace"].get("running"):
-    fail.append(f"trace {r['trace']}")
-if r["sweeps"] < 10 or [h["ttl"] for h in r["hops"]] != [1, 2, 3, 4, 5]:
-    fail.append(f"{r['sweeps']} sweeps, hops {[h['ttl'] for h in r['hops']]}")
-pins = get("/pinned?target=dest2")["pinned"]
-if len(pins) != 1 or pins[0]["rule"] != "always" or pins[0]["to_ms"] is not None:
-    fail.append(f"pins {pins}")
-def post(target, auth):
-    req = urllib.request.Request(f"{base}/paths/{target}/trace-now", method="POST", data=b"")
+def post(target, vantage, auth):
+    req = urllib.request.Request(f"{base}/paths/{target}/trace-now?vantage={vantage}", method="POST", data=b"")
     if auth:
         req.add_header("Authorization", "Basic " + base64.b64encode(b"op:lab-password").decode())
     try:
         return urllib.request.urlopen(req, timeout=10).status
     except urllib.error.HTTPError as e:
         return e.code
-codes = (post("dest2", True), post("dest2", False), post("dest", True))
-if codes != (200, 403, 409):
-    fail.append(f"trace-now answered {codes}, want (200, 403, 409)")
-if fail:
-    print("FAIL on_alert trace: " + "; ".join(fail))
-    sys.exit(1)
-print(f"PASS on_alert trace ({started[0]['t'] - raised[0]['t']} ms after the alert's round, {r['sweeps']} sweeps, pin {pins[0]['id']})")
+ev = get("/events?target=dest2&limit=500")["events"]
+status = 0
+for vantage in ("home", "edge"):
+    fail = []
+    mine = [e for e in ev if e.get("vantage") == vantage]
+    raised = [e for e in mine if e["kind"] == "alert_raised" and e.get("rule") == "always"]
+    started = [e for e in mine if e["kind"] == "trace_started"]
+    if len(raised) != 1 or len(started) != 1:
+        fail.append(f"{len(raised)} raises and {len(started)} trace starts, want 1 each")
+    elif not 0 <= started[0]["t"] - raised[0]["t"] <= 10_000 + 1_000:
+        fail.append(f"trace started {started[0]['t'] - raised[0]['t']} ms after the alert's round")
+    r = get(f"/paths/dest2?range=3h&vantage={vantage}")
+    if r["trace"]["mode"] != "on_alert" or not r["trace"].get("running"):
+        fail.append(f"trace {r['trace']}")
+    if r["sweeps"] < 10 or [h["ttl"] for h in r["hops"]] != [1, 2, 3, 4, 5]:
+        fail.append(f"{r['sweeps']} sweeps, hops {[h['ttl'] for h in r['hops']]}")
+    pins = get(f"/pinned?target=dest2&vantage={vantage}")["pinned"]
+    if len(pins) != 1 or pins[0]["rule"] != "always" or pins[0]["to_ms"] is not None:
+        fail.append(f"pins {pins}")
+    codes = (post("dest2", vantage, True), post("dest2", vantage, False), post("dest", vantage, True))
+    if codes != (200, 403, 409):
+        fail.append(f"trace-now answered {codes}, want (200, 403, 409)")
+    if fail:
+        print(f"FAIL on_alert trace from {vantage}: " + "; ".join(fail))
+        status = 1
+        continue
+    print(f"PASS on_alert trace from {vantage} ({started[0]['t'] - raised[0]['t']} ms after the alert's round, {r['sweeps']} sweeps, pin {pins[0]['id']})")
+sys.exit(status)
 ALERTEOF
 # Switch the route: one route_changed within 3 sweeps (1.5 s) with the
 # right diff, its alert, and no change before it from hop 2's ECMP.

@@ -223,7 +223,15 @@ impl Assignments {
 }
 
 /// What an agent can measure, as it reports in Hello.
-pub const CAPABILITIES: [&str; 6] = ["icmp4", "icmp6", "tcp", "dns", "http", "trace"];
+pub const CAPABILITIES: [&str; 7] = [
+    "icmp4",
+    "icmp6",
+    "tcp",
+    "dns",
+    "http",
+    "trace",
+    "trace_on_alert",
+];
 
 /// Why an agent with `capabilities` cannot run the trace `spec`, if it
 /// cannot.
@@ -231,6 +239,12 @@ pub fn missing_trace(spec: &TraceSpec, capabilities: &[String]) -> Option<String
     let has = |c: &str| capabilities.iter().any(|x| x == c);
     if !has("trace") {
         return Some("the agent does not run traces (it is older than the server)".to_string());
+    }
+    // An older agent would trace it all the time.
+    if spec.trace.mode == rl_core::config::TraceMode::OnAlert && !has("trace_on_alert") {
+        return Some(
+            "the agent does not run on_alert traces (it is older than the server)".to_string(),
+        );
     }
     let icmp = match spec.family {
         Family::V4 => has("icmp4"),
@@ -542,6 +556,23 @@ mod tests {
             plain.version
         );
         assert_ne!(snapshot_with(vec![a], vec![t]).version, plain.version);
+    }
+
+    #[test]
+    fn on_alert_traces_need_an_agent_that_runs_them() {
+        let caps = |c: &[&str]| c.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let mut t = trace();
+        assert_eq!(missing_trace(&t, &caps(&["icmp4", "trace"])), None);
+        t.trace.mode = rl_core::config::TraceMode::OnAlert;
+        assert!(
+            missing_trace(&t, &caps(&["icmp4", "trace"]))
+                .unwrap()
+                .contains("on_alert")
+        );
+        assert_eq!(
+            missing_trace(&t, &caps(&["icmp4", "trace", "trace_on_alert"])),
+            None
+        );
     }
 
     #[test]

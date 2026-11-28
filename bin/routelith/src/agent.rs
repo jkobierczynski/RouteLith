@@ -342,6 +342,7 @@ fn capabilities() -> Vec<String> {
     caps.extend(["tcp", "dns", "http"].map(String::from));
     if icmp {
         caps.push("trace".to_string());
+        caps.push("trace_on_alert".to_string());
     }
     caps
 }
@@ -398,6 +399,9 @@ async fn session(
                     if s.outbound.send(msg).await.is_err() {
                         return "the stream closed".to_string();
                     }
+                }
+                Ok(Some(pb::ServerMessage { msg: Some(pb::server_message::Msg::TraceRun(r)) })) => {
+                    m.trace_run(r.raw_series, r.for_ms);
                 }
                 Ok(Some(pb::ServerMessage { msg: Some(pb::server_message::Msg::Ack(a)) })) => {
                     let r = outbox.lock().ack(a.up_to_seq);
@@ -532,6 +536,11 @@ struct Measuring {
     version: Option<String>,
     stop: Option<tokio::sync::watch::Sender<bool>>,
     jobs: tokio::task::JoinSet<()>,
+    /// The snapshot's on_alert traces, run when the server says (§21.9
+    /// P12), by raw series.
+    on_alert: HashMap<u64, (rl_sched::TraceJob, rl_sched::OpenTracer)>,
+    /// On-alert traces running now: when each one's lease ends.
+    runs: HashMap<u64, tokio::sync::watch::Sender<tokio::time::Instant>>,
 }
 
 impl Measuring {
@@ -570,13 +579,56 @@ impl Measuring {
             version: None,
             stop: None,
             jobs: tokio::task::JoinSet::new(),
+            on_alert: HashMap::new(),
+            runs: HashMap::new(),
         }
+    }
+
+    /// Run an on_alert trace for `for_ms` from now (a lease the server
+    /// renews), or stop it with 0.
+    fn trace_run(&mut self, raw: u64, for_ms: u32) {
+        let now = tokio::time::Instant::now();
+        let until = now + Duration::from_millis(u64::from(for_ms));
+        // A run whose task has ended is gone.
+        self.runs.retain(|_, tx| !tx.is_closed());
+        if let Some(tx) = self.runs.get(&raw) {
+            let _ = tx.send(until);
+            if for_ms == 0 {
+                self.runs.remove(&raw);
+                eprintln!("routelith agent: on_alert trace {raw} stopped");
+            }
+            return;
+        }
+        if for_ms == 0 {
+            return;
+        }
+        let Some((job, open)) = self.on_alert.get(&raw).cloned() else {
+            eprintln!(
+                "routelith agent: the server asked for trace {raw}, which this agent does not run on alert"
+            );
+            return;
+        };
+        eprintln!(
+            "routelith agent: on_alert trace {raw} ({} {}) started",
+            job.target,
+            job.family.as_str()
+        );
+        let (tx, rx) = tokio::sync::watch::channel(until);
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        let trace = rl_sched::run_trace(job, open, self.sink.clone(), self.sweeps.clone(), stop);
+        self.jobs.spawn(leased(trace, rx, stop_tx));
+        self.runs.insert(raw, tx);
     }
 
     async fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(true);
         }
+        let now = tokio::time::Instant::now();
+        for (_, tx) in self.runs.drain() {
+            let _ = tx.send(now);
+        }
+        self.on_alert.clear();
         while self.jobs.join_next().await.is_some() {}
         self.version = None;
     }
@@ -676,13 +728,19 @@ impl Measuring {
             started += 1;
         }
         let traced = self.start_traces(&snap.traces, pps, &mut refused, &stop_rx);
+        let on_alert = self.on_alert.len();
         eprintln!(
-            "routelith agent: configuration {}: measuring {started} series{}{}",
+            "routelith agent: configuration {}: measuring {started} series{}{}{}",
             snap.version,
-            match traced {
+            match traced - on_alert {
                 0 => String::new(),
                 1 => ", tracing 1 path".to_string(),
                 n => format!(", tracing {n} paths"),
+            },
+            match on_alert {
+                0 => String::new(),
+                1 => ", 1 more on alert".to_string(),
+                n => format!(", {n} more on alert"),
             },
             if refused.is_empty() {
                 String::new()
@@ -708,8 +766,9 @@ impl Measuring {
 impl Measuring {
     /// Start the traces of a snapshot (§21.9 P10), in order, while they
     /// fit: at most [`MAX_TRACES`], and with the series already started
-    /// (`pps`) within max_pps. Refusals name a trace by its raw series.
-    /// Returns how many started.
+    /// (`pps`) within max_pps. An on_alert trace counts as if it ran, and
+    /// is kept to run when the server says (P12). Refusals name a trace
+    /// by its raw series. Returns how many fit.
     fn start_traces(
         &mut self,
         traces: &[pb::TraceAssignment],
@@ -791,6 +850,11 @@ impl Measuring {
                 v6_usable,
                 cfg: spec.trace,
             };
+            started += 1;
+            if job.cfg.mode == rl_core::config::TraceMode::OnAlert {
+                self.on_alert.insert(t.raw_series, (job, open));
+                continue;
+            }
             self.jobs.spawn(rl_sched::run_trace(
                 job,
                 open,
@@ -798,10 +862,36 @@ impl Measuring {
                 self.sweeps.clone(),
                 stop.clone(),
             ));
-            started += 1;
         }
         started
     }
+}
+
+/// Run `trace` until its lease (`until`, which the server extends) ends,
+/// then stop it with `stop` so its last sweep finishes.
+async fn leased(
+    trace: impl std::future::Future<Output = ()>,
+    mut until: tokio::sync::watch::Receiver<tokio::time::Instant>,
+    stop: tokio::sync::watch::Sender<bool>,
+) {
+    tokio::pin!(trace);
+    loop {
+        let deadline = *until.borrow_and_update();
+        if deadline <= tokio::time::Instant::now() {
+            break;
+        }
+        tokio::select! {
+            () = &mut trace => return,
+            () = tokio::time::sleep_until(deadline) => {}
+            r = until.changed() => {
+                if r.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(30), trace).await;
 }
 
 /// Traces one agent runs at most, as `max_trace_targets` on a server.

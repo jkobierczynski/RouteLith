@@ -239,7 +239,12 @@ and `max_pps` with the continuous ones; one that would go over is not
 started, with a `trace_skipped` event (1104). In the path view of such a
 target an operator or admin can press "Trace now" to trace it for 10
 minutes (`POST /api/v1/paths/<target>/trace-now`, with `vantage` and
-`family` like the path API). Agents do not run on_alert traces yet.
+`family` like the path API). An agent's on_alert traces run the same way:
+the server tells the agent to start one and renews it every minute while
+it should run, so an agent that loses the server stops it within 5
+minutes. They count against the agent's own budget (50 traces and its
+`max_pps`) as if they always ran; an agent older than the server is not
+given them.
 
 Every alert on a traced target pins its trace: the sweeps from one
 `trace_step` before the raise to `trace_hold` after the clear are copied

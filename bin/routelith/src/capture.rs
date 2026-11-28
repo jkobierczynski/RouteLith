@@ -30,6 +30,11 @@ const DAY_MS: i64 = 86_400_000;
 const PIN_SETTLE_MS: i64 = 30_000;
 /// How often [`Captures::tick`] runs.
 pub(crate) const TICK: Duration = Duration::from_secs(1);
+/// How long an agent runs an on_alert trace it was told to run, unless
+/// told again: an agent that loses the server stops within this.
+const LEASE_MS: u32 = 5 * 60_000;
+/// How often a running agent trace is told again.
+const RENEW_MS: i64 = 60_000;
 
 /// One trace, as captures see it.
 #[derive(Clone)]
@@ -40,6 +45,8 @@ pub(crate) struct Entry {
     pub(crate) family: String,
     /// For this server's own on_alert traces: the trace to run.
     pub(crate) job: Option<rl_sched::TraceJob>,
+    /// An agent's on_alert trace: the agent (`vantage`) runs it when told.
+    pub(crate) remote: bool,
     pub(crate) step_ms: i64,
     pub(crate) hold_ms: i64,
     /// Probes per second at most while it runs.
@@ -64,7 +71,13 @@ pub(crate) struct Senders {
     pub(crate) sweeps: rl_sched::SweepSink,
     /// For events from outside the store thread.
     pub(crate) event: Arc<dyn Fn(Event) -> bool + Send + Sync>,
+    /// Tells an agent to run one of its on_alert traces for so many ms
+    /// (0 stops it); false if the agent is not connected.
+    pub(crate) agent_run: Option<AgentRun>,
 }
+
+/// See [`Senders::agent_run`].
+pub(crate) type AgentRun = Arc<dyn Fn(&str, u64, u32) -> bool + Send + Sync>;
 
 /// A raise or clear on a series.
 #[derive(Debug, Clone)]
@@ -83,8 +96,11 @@ pub(crate) struct AlertNote {
 }
 
 struct Run {
-    stop: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
+    /// This server's own trace: how to stop it, and its task. `None` for
+    /// an agent's, which runs on a lease renewed every [`RENEW_MS`].
+    local: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+    /// When an agent's lease was last renewed.
+    leased_at: i64,
     since_ms: i64,
     /// Raised alerts that keep it running: (series, rule).
     alerts: BTreeSet<(u64, String)>,
@@ -213,7 +229,12 @@ impl Captures {
 
     /// Why one more on_alert trace cannot start now, if so.
     fn over_budget(&self, st: &State, e: &Entry) -> Option<String> {
-        let running = u32::try_from(st.runs.len()).unwrap_or(u32::MAX);
+        if e.remote {
+            // The agent counted it against its own budget already.
+            return None;
+        }
+        let local = st.runs.values().filter(|r| r.local.is_some()).count();
+        let running = u32::try_from(local).unwrap_or(u32::MAX);
         if self.budget.continuous + running >= self.budget.max_traces {
             return Some(format!(
                 "over max_trace_targets = {}",
@@ -224,6 +245,7 @@ impl Captures {
             .runs
             .keys()
             .filter_map(|raw| self.entries.iter().find(|x| x.raw_series == *raw))
+            .filter(|x| !x.remote)
             .map(|x| x.pps)
             .sum();
         let need = self.budget.base_pps + pps + e.pps;
@@ -236,22 +258,58 @@ impl Captures {
         None
     }
 
-    /// Start an on_alert trace; `None` if it cannot (no senders yet).
-    fn start(&self, e: &Entry, now: i64) -> Option<Run> {
-        let job = e.job.clone()?;
+    /// Whether captures start this entry's trace: this server's own
+    /// on_alert trace, or an agent's.
+    fn runnable(e: &Entry) -> bool {
+        e.job.is_some() || e.remote
+    }
+
+    /// Tell an agent to run (or with 0 stop) an on_alert trace; false if
+    /// it is not connected.
+    fn tell(&self, e: &Entry, for_ms: u32) -> bool {
         let senders = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
-        let s = senders.as_ref()?;
-        let (stop, stop_rx) = watch::channel(false);
-        let task = self.rt.spawn(rl_sched::run_trace(
-            job,
-            s.open.clone(),
-            s.sink.clone(),
-            s.sweeps.clone(),
-            stop_rx,
-        ));
+        senders
+            .as_ref()
+            .and_then(|s| s.agent_run.as_ref())
+            .is_some_and(|run| run(&e.vantage, e.raw_series, for_ms))
+    }
+
+    /// Start an on_alert trace; `None` if it cannot (no senders yet). An
+    /// agent's runs even while the agent is away: it is told when the
+    /// lease is renewed.
+    fn start(&self, e: &Entry, now: i64) -> Option<Run> {
+        let local = match e.job.clone() {
+            Some(job) => {
+                let senders = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
+                let s = senders.as_ref()?;
+                let (stop, stop_rx) = watch::channel(false);
+                let task = self.rt.spawn(rl_sched::run_trace(
+                    job,
+                    s.open.clone(),
+                    s.sink.clone(),
+                    s.sweeps.clone(),
+                    stop_rx,
+                ));
+                Some((stop, task))
+            }
+            None if e.remote => {
+                if self
+                    .senders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_none_or(|s| s.agent_run.is_none())
+                {
+                    return None;
+                }
+                self.tell(e, LEASE_MS);
+                None
+            }
+            None => return None,
+        };
         Some(Run {
-            stop,
-            task,
+            local,
+            leased_at: now,
             since_ms: now,
             alerts: BTreeSet::new(),
             hold_until: 0,
@@ -291,7 +349,7 @@ impl Captures {
                     }
                     slot.insert(pin);
                 }
-                if e.job.is_none() || late {
+                if !Self::runnable(e) || late {
                     continue;
                 }
                 if let Some(run) = st.runs.get_mut(&e.raw_series) {
@@ -391,10 +449,16 @@ impl Captures {
             .iter()
             .find(|e| e.raw_series == raw)
             .ok_or("no such trace")?;
-        if e.job.is_none() {
+        if !Self::runnable(e) {
             return Err(format!(
-                "{} ({}) is not traced by this server on alert",
-                e.target, e.family
+                "{} ({}) from {} is not traced on alert",
+                e.target, e.family, e.vantage
+            ));
+        }
+        if e.remote && !self.tell(e, LEASE_MS) {
+            return Err(format!(
+                "agent {} is not connected, so it cannot trace now",
+                e.vantage
             ));
         }
         let until = now + TRACE_NOW_MS;
@@ -492,8 +556,17 @@ impl Captures {
                 let Some(run) = st.runs.remove(&raw) else {
                     continue;
                 };
-                let _ = run.stop.send(true);
-                if let Some(e) = self.entries.iter().find(|e| e.raw_series == raw) {
+                let entry = self.entries.iter().find(|e| e.raw_series == raw);
+                match (&run.local, entry) {
+                    (Some((stop, _)), _) => {
+                        let _ = stop.send(true);
+                    }
+                    (None, Some(e)) => {
+                        self.tell(e, 0);
+                    }
+                    (None, None) => {}
+                }
+                if let Some(e) = entry {
                     let mut ev = Self::event(
                         e,
                         now,
@@ -508,6 +581,18 @@ impl Captures {
                     ev.since = Some(run.since_ms);
                     events.push(ev);
                 }
+            }
+            let renew: Vec<&Entry> = st
+                .runs
+                .iter_mut()
+                .filter(|(_, r)| r.local.is_none() && now - r.leased_at >= RENEW_MS)
+                .filter_map(|(raw, r)| {
+                    r.leased_at = now;
+                    self.entries.iter().find(|e| e.raw_series == *raw)
+                })
+                .collect();
+            for e in renew {
+                self.tell(e, LEASE_MS);
             }
             let due: Vec<PinInfo> = st
                 .pins
@@ -578,12 +663,23 @@ impl Captures {
 
     /// Stop every trace and let go of the senders, so the store can end.
     pub(crate) async fn shutdown(&self) {
-        let runs: Vec<Run> = self.lock().runs.drain().map(|(_, r)| r).collect();
-        for r in &runs {
-            let _ = r.stop.send(true);
+        let runs: Vec<(u64, Run)> = self.lock().runs.drain().collect();
+        for (raw, r) in &runs {
+            match &r.local {
+                Some((stop, _)) => {
+                    let _ = stop.send(true);
+                }
+                None => {
+                    if let Some(e) = self.entries.iter().find(|e| e.raw_series == *raw) {
+                        self.tell(e, 0);
+                    }
+                }
+            }
         }
-        for r in runs {
-            let _ = tokio::time::timeout(Duration::from_secs(5), r.task).await;
+        for (_, r) in runs {
+            if let Some((_, task)) = r.local {
+                let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            }
         }
         self.senders
             .lock()
@@ -673,6 +769,7 @@ mod tests {
                 v6_usable: false,
                 cfg: cfg(mode),
             }),
+            remote: false,
             step_ms: MIN,
             hold_ms: 10 * MIN,
             pps: 1.2,
@@ -701,6 +798,7 @@ mod tests {
                 ev.lock().unwrap().push(e);
                 true
             }),
+            agent_run: None,
         });
         (c, events)
     }
@@ -802,6 +900,61 @@ mod tests {
         assert_eq!(ev[0].kind, EventKind::TraceStopped);
         assert_eq!(ev[0].message, "web (v4): trace stopped after 11 minutes");
         assert_eq!(ev[0].since, Some(now));
+    }
+
+    #[tokio::test]
+    async fn an_agents_on_alert_trace_runs_on_a_renewed_lease() {
+        let d = tempfile::tempdir().unwrap();
+        let mut e = entry(10, rl_core::config::TraceMode::OnAlert);
+        e.job = None;
+        e.remote = true;
+        let mut b = budget(1);
+        // The server's own budget is full; the agent's is its own.
+        b.continuous = 1;
+        let c = Captures::new(d.path(), vec![e], b);
+        let told: Arc<Mutex<Vec<(String, u64, u32)>>> = Arc::default();
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (t, up) = (told.clone(), connected.clone());
+        c.connect(Senders {
+            open: Arc::new(|_| Err("no tracer in tests".to_string())),
+            sink: Arc::new(|_| true),
+            sweeps: Arc::new(|_, _| true),
+            event: Arc::new(|_| true),
+            agent_run: Some(Arc::new(move |agent, raw, ms| {
+                t.lock().unwrap().push((agent.to_string(), raw, ms));
+                up.load(std::sync::atomic::Ordering::Relaxed)
+            })),
+        });
+        let now = rl_fed::now_ms();
+        // Away: Trace now says so; an alert starts it anyway, for when the
+        // agent is back.
+        assert!(
+            c.trace_now_at(10, None, now)
+                .unwrap_err()
+                .contains("not connected")
+        );
+        let ev = c.alert(&note(true, now, now), now);
+        assert_eq!(ev[0].kind, EventKind::TraceStarted);
+        connected.store(true, std::sync::atomic::Ordering::Relaxed);
+        told.lock().unwrap().clear();
+        c.tick(now + 30_000).await;
+        assert!(told.lock().unwrap().is_empty());
+        c.tick(now + RENEW_MS).await;
+        assert_eq!(
+            told.lock().unwrap().as_slice(),
+            &[("home".to_string(), 10, LEASE_MS)]
+        );
+        // Cleared and held: the agent is told to stop.
+        c.alert(&note(false, now + MIN, now), now + MIN);
+        c.tick(now + 11 * MIN).await;
+        assert!(c.runs().is_empty());
+        assert_eq!(
+            told.lock().unwrap().last(),
+            Some(&("home".to_string(), 10, 0))
+        );
+        // Trace now while connected.
+        assert!(c.trace_now_at(10, Some("jan"), now + 12 * MIN).is_ok());
+        assert_eq!(c.runs()[&10].reasons, vec!["trace now".to_string()]);
     }
 
     #[tokio::test]
