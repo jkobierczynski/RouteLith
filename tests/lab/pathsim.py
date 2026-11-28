@@ -8,6 +8,12 @@ drops a share LOSS of its own Time Exceeded replies (as a router that rate
 limits ICMP does); FORWARD_LOSS drops that share of the packets passing
 router LOSSY, so the loss shows at every hop after it too.
 
+DESTS lists more IPv4 destinations behind the same routers by their last
+octet (198.51.100.<n>; default 10 only). FORWARD_LOSS_DESTS limits
+FORWARD_LOSS to those of them (default all). DEST_LOSS = "<n>:<share>"
+drops that share of destination <n>'s own echo replies only, as a lossy
+last mile would.
+
 ECMP_HOP (0 = none) answers from one of two routers at random, router t
 or router 100 + t, as a load-balanced hop does. SIGUSR1 switches the route:
 from then on routers SWITCH_FROM and up are router 50 + t instead.
@@ -43,6 +49,14 @@ switched = False
 random.seed(int(os.environ.get("SEED", "1")))
 
 DEST4 = bytes([198, 51, 100, 10])
+DESTS4 = {bytes([198, 51, 100, int(n)]) for n in os.environ.get("DESTS", "10").split(",")}
+FORWARD_LOSS_DESTS = (
+    {bytes([198, 51, 100, int(n)]) for n in os.environ["FORWARD_LOSS_DESTS"].split(",")}
+    if os.environ.get("FORWARD_LOSS_DESTS")
+    else None
+)
+_dl = os.environ.get("DEST_LOSS", "")
+DEST_LOSS = {bytes([198, 51, 100, int(_dl.split(":")[0])]): float(_dl.split(":")[1])} if _dl else {}
 DEST6 = bytes.fromhex("20010db8010000000000000000000010")
 
 
@@ -124,15 +138,18 @@ class Sender(threading.Thread):
             os.write(self.fd, pkt)
 
 
-def answer(ttl, now, reply, exceeded):
-    """Schedule the answer to a probe that left with `ttl`."""
+def answer(ttl, now, reply, exceeded, dst=DEST4):
+    """Schedule the answer to a probe for `dst` that left with `ttl`."""
     passes_lossy = ttl > LOSSY
-    if passes_lossy and random.random() < FORWARD_LOSS:
+    forward_loss = FORWARD_LOSS if FORWARD_LOSS_DESTS is None or dst in FORWARD_LOSS_DESTS else 0
+    if passes_lossy and random.random() < forward_loss:
         return None
     if ttl < HOPS:
         if ttl == LOSSY and random.random() < LOSS:
             return None
         return now + ttl * HOP_DELAY, exceeded(ttl)
+    if random.random() < DEST_LOSS.get(dst, 0):
+        return None
     return now + HOPS * HOP_DELAY, reply()
 
 
@@ -156,14 +173,15 @@ def main():
         if version == 4 and len(p) >= 28 and p[9] == 1:
             ihl = (p[0] & 15) * 4
             ttl, src, dst, body = p[8], p[12:16], p[16:20], p[ihl:]
-            if dst != DEST4 or body[0] != 8:
+            if dst not in DESTS4 or body[0] != 8:
                 continue
             quoted = p[: ihl + 8]
             got = answer(
                 ttl,
                 now,
-                lambda: ipv4(DEST4, src, icmp4(0, 0, body[4:])),
+                lambda: ipv4(dst, src, icmp4(0, 0, body[4:])),
                 lambda t: ipv4(router4(t), src, icmp4(11, 0, b"\0\0\0\0" + quoted)),
+                dst,
             )
         elif version == 6 and len(p) >= 48 and p[6] == 58:
             ttl, src, dst, body = p[7], p[8:24], p[24:40], p[40:]

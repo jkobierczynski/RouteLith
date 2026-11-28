@@ -50,14 +50,16 @@ fn severity(kind: EventKind) -> u8 {
         | EventKind::AgentClockSkew
         | EventKind::AgentRoundsLost
         | EventKind::AsPathChanged
-        | EventKind::TraceSkipped => 4, // warning
+        | EventKind::TraceSkipped
+        | EventKind::SharedHop => 4, // warning
         EventKind::AlertCleared
         | EventKind::IpChanged
         | EventKind::AgentConnected
         | EventKind::AgentClockOk
         | EventKind::RouteChanged
         | EventKind::TraceStarted
-        | EventKind::TraceStopped => 5, // notice
+        | EventKind::TraceStopped
+        | EventKind::SharedHopCleared => 5, // notice
         EventKind::ServerStarted
         | EventKind::ServerStopped
         | EventKind::AgentEnrolled
@@ -110,6 +112,10 @@ pub fn format_rfc5424(e: &Event, h: &Header) -> String {
     };
     param("vantage", Some(e.vantage.clone()));
     param("target", e.target.clone());
+    param(
+        "targets",
+        (!e.targets.is_empty()).then(|| e.targets.join(",")),
+    );
     param("family", e.family.clone());
     param("series", e.series.map(|s| s.to_string()));
     param("rule", e.rule.clone());

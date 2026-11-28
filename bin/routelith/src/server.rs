@@ -546,6 +546,7 @@ pub(crate) async fn serve(
     let remote_tx = tx.clone();
     let agent_feed = tokio::spawn(feed_agent_rounds(agent_rounds_rx, remote_tx));
     let event_tx = tx.clone();
+    let hop_tx = tx.clone();
     let sweep_tx = tx.clone();
     let sweeps: rl_sched::SweepSink = Arc::new(move |series, s| {
         sweep_tx
@@ -582,6 +583,31 @@ pub(crate) async fn serve(
             loop {
                 t.tick().await;
                 c.tick(now_ms()).await;
+            }
+        })
+    };
+    // Shared hops (§21.9 P13) among the alerts on traced targets.
+    let shared_hops = {
+        let c = captures.clone();
+        let s = crate::sharedhop::SharedHops::new(
+            cfg.server.data_dir.clone(),
+            &cfg.alerts,
+            Some(enricher.clone()),
+        );
+        let tx = hop_tx;
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(crate::sharedhop::EVAL);
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                t.tick().await;
+                for e in s.eval(c.open_alerts(), now_ms()).await {
+                    if tx.try_send(Input::Event(e.clone())).is_err() {
+                        eprintln!(
+                            "routelith server: event: {} (not logged: queue full)",
+                            e.message
+                        );
+                    }
+                }
             }
         })
     };
@@ -737,6 +763,7 @@ pub(crate) async fn serve(
     eprintln!("routelith server: stopping");
     let _ = stop_tx.send(true);
     capture_tick.abort();
+    shared_hops.abort();
     // Its traces hold store senders.
     captures.shutdown().await;
     if let Some((a, events)) = agents {

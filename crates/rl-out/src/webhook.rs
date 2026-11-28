@@ -415,6 +415,8 @@ pub(crate) fn title(e: &Event) -> String {
         EventKind::TraceStarted => "trace started",
         EventKind::TraceStopped => "trace stopped",
         EventKind::TraceSkipped => "trace skipped",
+        EventKind::SharedHop => "shared hop",
+        EventKind::SharedHopCleared => "shared hop cleared",
         EventKind::Unknown => "event",
     };
     let rule = e
@@ -429,6 +431,11 @@ pub(crate) fn title(e: &Event) -> String {
         None if e.kind.as_str().starts_with("agent_") => {
             format!("Routelith: {} {what}", e.vantage)
         }
+        None if !e.targets.is_empty() => format!(
+            "Routelith: {what} {} ({})",
+            e.to.as_deref().unwrap_or("?"),
+            e.targets.join(", ")
+        ),
         None => format!("Routelith: {what}{rule}{late}"),
     }
 }
@@ -437,6 +444,10 @@ pub(crate) fn title(e: &Event) -> String {
 pub(crate) fn facts(e: &Event) -> Vec<(&'static str, String)> {
     [
         ("Target", e.target.clone()),
+        (
+            "Targets",
+            (!e.targets.is_empty()).then(|| e.targets.join(", ")),
+        ),
         ("Family", e.family.clone()),
         ("Rule", e.rule.clone()),
         ("Value", e.value.map(|v| v.to_string())),

@@ -314,7 +314,8 @@ pub fn build(
             message: "first degradation (start of the round that began it)".into(),
         });
         for e in events {
-            let mine = e.target.as_ref().is_some_and(|t| targets.contains(t));
+            let mine = e.target.as_ref().is_some_and(|t| targets.contains(t))
+                || e.targets.iter().any(|t| targets.contains(t));
             let within = e.t >= inc.start && e.t <= last;
             let keep = match e.kind {
                 EventKind::AlertRaised | EventKind::AlertCleared => {
@@ -330,7 +331,9 @@ pub fn build(
                 | EventKind::AsPathChanged
                 | EventKind::TraceStarted
                 | EventKind::TraceStopped
-                | EventKind::TraceSkipped => mine && within,
+                | EventKind::TraceSkipped
+                | EventKind::SharedHop
+                | EventKind::SharedHopCleared => mine && within,
                 EventKind::ServerStarted | EventKind::ServerStopped => within,
                 // An agent's outage only matters to its own series' incidents;
                 // the timeline is per target, so these stay out.

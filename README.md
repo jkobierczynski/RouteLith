@@ -255,6 +255,19 @@ their hop table and a download; `GET /api/v1/pinned` lists them (`target`,
 `vantage`, `family` filter), `GET /api/v1/pinned/<id>` gives a pin's hop
 table and `GET /api/v1/pinned/<id>/sweeps` every sweep as JSON.
 
+When two or more traced targets of one vantage alert at once and the
+problem starts at a hop their paths share, a `shared_hop` event (1105)
+names that hop with its rDNS and ASN, the targets behind it and the
+numbers that put it there; `shared_hop_cleared` (1106) follows when it no
+longer explains them. The target alerts still fire. A target's problem
+starts at the earliest hop from which every answering hop to the
+destination shows it: loss at the rule's loss limit (5 % for rules not
+about loss), or a median rise of at least half the destination's against
+the half hour before the alert. So a router that rate limits its own
+replies, or does not answer, does not hide or fake the start. It is
+looked for every 15 s from the sweeps of the alerts' span (at most the
+last 5 minutes).
+
 History from SmokePing comes over with `routelith ctl import smokeping`,
 with the server stopped. It reads `rrdtool dump` XML, so the RRD files can
 be dumped on the SmokePing machine and copied over:
