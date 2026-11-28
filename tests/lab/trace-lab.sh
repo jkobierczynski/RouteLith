@@ -32,6 +32,12 @@ SWEEPS=${SWEEPS:-300}
 UI_PORT=${UI_PORT:-18080}
 SERVER_SECS=${SERVER_SECS:-150}
 RTT_TOL_MS=${RTT_TOL_MS:-0.5}
+# The simulator is a Python script, so its replies are only as punctual as
+# the machine is idle. In CI (CI is set) an RTT off by more than
+# RTT_TOL_MS fails; elsewhere it is a warning, and only an RTT off by a
+# whole hop's delay fails. RTT_STRICT=1 or 0 overrides.
+if [[ -n ${CI:-} ]]; then RTT_STRICT=${RTT_STRICT:-1}; else RTT_STRICT=${RTT_STRICT:-0}; fi
+export RTT_STRICT
 
 if [[ ${RL_TRACE_LAB_INNER:-} != 1 ]]; then
     exec env RL_TRACE_LAB_INNER=1 unshare --net "$0" "$@"
@@ -75,12 +81,13 @@ start_sim() {
 # check NAME JSON HOPS LOSSES(space-separated, percent per hop) DEST
 check() {
     python3 - "$@" <<'EOF'
-import json, sys
+import json, os, sys
 name, path, hops, losses, dest, tol, delay = sys.argv[1:8]
 r = json.load(open(path))
 hops, tol, delay = int(hops), float(tol), float(delay)
 want_loss = [float(x) for x in losses.split()]
 fail = []
+warn = []
 got = r["hops"]
 if len(got) != hops:
     fail.append(f"{len(got)} hops, want {hops}")
@@ -98,9 +105,15 @@ for i, h in enumerate(got[:hops]):
         fail.append(f"hop {ttl}: loss {loss:.1f} %, want {want_loss[i]:.0f} % +- 5")
     med = (h["median_us"] or 0) / 1000.0
     exp = delay * ttl
-    if abs(med - exp) > tol:
+    off = abs(med - exp)
+    if off > tol and (os.environ.get("RTT_STRICT") == "1" or off > delay):
         fail.append(f"hop {ttl}: median {med:.3f} ms, want {exp:.1f} +- {tol} ms")
+    elif off > tol:
+        warn.append(f"hop {ttl}: median {med:.3f} ms, want {exp:.1f} +- {tol} ms")
     print(f"  {name} hop {ttl}: {','.join(addrs) or '???'} loss {loss:5.1f} % median {med:.3f} ms")
+if warn:
+    print(f"WARN {name}: RTT off (the simulator's timing on a busy machine; "
+          f"fails in CI or with RTT_STRICT=1): " + "; ".join(warn))
 if fail:
     print(f"FAIL {name}: " + "; ".join(fail))
     sys.exit(1)
