@@ -119,8 +119,11 @@ class Sender(threading.Thread):
                     self.cv.wait(wait - 0.001)
                     continue
                 heapq.heappop(self.heap)
+            # Spin the last millisecond for precise timing, but give up the
+            # GIL each turn: a probe read while this thread spins would
+            # otherwise wait for it, and its reply would come late.
             while time.monotonic() < due:
-                pass  # spin the last millisecond for precise timing
+                time.sleep(0)
             os.write(self.fd, pkt)
 
 
@@ -141,7 +144,27 @@ def switch(*_):
     switched = True
 
 
+def stay_awake():
+    """Keep the CPUs out of deep idle states while the simulator runs.
+
+    The simulator times each answer from when it read the probe. Between
+    probes it sleeps for 10-20 ms, long enough for a desktop CPU to go into
+    a deep C-state, and waking from one can take half a millisecond: that
+    time would be added to the hop's round trip. Holding
+    /dev/cpu_dma_latency open with 0 asks the kernel for the shallowest
+    idle states only (root only; without it, the run goes on as before).
+    """
+    try:
+        f = open("/dev/cpu_dma_latency", "wb", buffering=0)
+        f.write(struct.pack("i", 0))
+        return f
+    except OSError as e:
+        print(f"pathsim: cannot hold /dev/cpu_dma_latency ({e}); RTTs may read high", file=sys.stderr)
+        return None
+
+
 def main():
+    awake = stay_awake()  # noqa: F841 (held open until the simulator exits)
     signal.signal(signal.SIGUSR1, switch)
     fd = os.open("/dev/net/tun", os.O_RDWR)
     fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", sys.argv[1].encode(), IFF_TUN | IFF_NO_PI))
