@@ -379,7 +379,8 @@ jobs:
 
   # macOS is best effort (architecture doc D4): compile only.
   # The web UI in Chromium against a running server: the overview matrix
-  # fills in and the canvas draws a smoke graph (architecture doc §21.4).
+  # fills in and the canvas draws a smoke graph (architecture doc §21.4),
+  # and a traced target's path view works (§21.9 P14).
   ui-browser:
     name: web UI (Chromium)
     runs-on: ubuntu-latest
@@ -396,6 +397,9 @@ jobs:
       - run: node tests/ui/smoke-graph.mjs target/debug/routelith
       - run: node tests/ui/login.mjs target/debug/routelith
       - run: node tests/ui/agents.mjs target/debug/routelith
+      # The path view traces 127.0.0.1 with an unprivileged ICMP socket.
+      - run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      - run: node tests/ui/path.mjs target/debug/routelith
 
   check-macos:
     name: check (macos-latest)

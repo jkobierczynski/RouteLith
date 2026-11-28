@@ -178,6 +178,14 @@ web --last 10m` prints the hops (loss, RTT and responders) from the store,
 `--json` for scripts. At most `max_trace_targets` (50) targets are traced;
 the rest are refused with a warning, and traces count against `max_pps`.
 
+In the web UI, a traced target's page links to its path view
+(`#/path/<target>`, with `vantage` and `family` when there are several):
+the destination's timeline, the hop table for a focus window (the last 10
+minutes; drag across a graph to pick another, and the address keeps it for
+a link), a hop's own timeline when you click its row, route changes marked
+on every timeline, and the path versions with what changed and their AS
+paths.
+
 `GET /api/v1/paths` lists the traces, and `GET /api/v1/paths/<target>`
 gives the hop table over a window (the last 10 minutes unless `from`/`to`
 or `range` is given; `vantage` and `family` pick the trace): per TTL the
