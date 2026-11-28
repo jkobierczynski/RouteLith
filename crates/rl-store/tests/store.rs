@@ -241,6 +241,9 @@ fn crash_child() {
     }
 }
 
+/// How long the crash child may take to reach each attempt's target.
+const CHILD_LIMIT_S: u64 = 120;
+
 /// §21.2: `kill -9` during writes, then restart: at most the last fsync
 /// batch is lost and every segment passes its CRC check.
 #[test]
@@ -258,7 +261,10 @@ fn kill_9_loses_at_most_the_last_sync() {
             .spawn()
             .unwrap();
         // Let it run long enough to write blocks, seal days and checkpoint.
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // The wait ends as soon as the target is reached; the limit is only
+        // for a child that hangs, and is wide because a Windows runner that
+        // fsyncs slowly next to the other store tests can need over 30 s.
+        let deadline = Instant::now() + Duration::from_secs(CHILD_LIMIT_S);
         let progress = dir.path().join("progress");
         let target = 200 * (attempt + 1);
         while Instant::now() < deadline {
@@ -284,7 +290,7 @@ fn kill_9_loses_at_most_the_last_sync() {
         let synced: i64 = std::fs::read_to_string(&progress).unwrap().parse().unwrap();
         assert!(
             synced >= target,
-            "child reached step {synced} of {target} in 30 s, so the run proves too little"
+            "child reached step {synced} of {target} in {CHILD_LIMIT_S} s, so the run proves too little"
         );
 
         // Restart: recovery must keep every synced round.
