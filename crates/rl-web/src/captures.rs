@@ -176,6 +176,7 @@ fn find_pin(s: &AppState, id: &str) -> Result<(PinInfo, PathBuf), Response> {
 
 /// The sweeps of a pin: copied ones once its span ended, else (still
 /// running) the trace tier's so far.
+#[allow(clippy::result_large_err)] // the error is the response itself
 async fn sweeps_of(
     s: &AppState,
     pin: &PinInfo,
