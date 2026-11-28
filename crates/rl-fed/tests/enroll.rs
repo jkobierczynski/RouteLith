@@ -772,3 +772,36 @@ async fn a_revoked_agent_is_an_event_once() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_server_tells_a_connected_agent_to_run_an_on_alert_trace() {
+    use rl_fed::pb::server_message;
+    let lab = lab().await;
+    let d = tempfile::tempdir().unwrap();
+    client::enroll(&lab.addr, &lab.token("edge"), d.path(), "1")
+        .await
+        .unwrap();
+    let id = Identity::load(d.path()).unwrap();
+    assert!(!lab.listener.control.trace_run("edge", 10, 300_000));
+    let mut s = client::connect(&lab.addr, &id, "1", Intro::default())
+        .await
+        .unwrap();
+    let msg = s.inbound.message().await.unwrap().unwrap();
+    assert!(
+        matches!(msg.msg, Some(server_message::Msg::Config(_))),
+        "{msg:?}"
+    );
+    assert!(lab.listener.control.trace_run("edge", 10, 300_000));
+    assert!(!lab.listener.control.trace_run("other", 10, 300_000));
+    let msg = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let m = s.inbound.message().await.unwrap().unwrap();
+            if let Some(server_message::Msg::TraceRun(r)) = m.msg {
+                return r;
+            }
+        }
+    })
+    .await
+    .expect("the TraceRun in time");
+    assert_eq!((msg.raw_series, msg.for_ms), (10, 300_000));
+}

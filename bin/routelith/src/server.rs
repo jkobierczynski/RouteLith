@@ -227,12 +227,14 @@ pub(crate) async fn serve(
             target: t.target.clone(),
             family: t.family.as_str().to_string(),
             job: None,
+            remote: false,
             step_ms: ms(t.cfg.step),
             hold_ms: ms(t.cfg.hold),
             #[allow(clippy::cast_precision_loss)]
             pps: t.cfg.probes_per_day() as f64 / 86_400.0,
         };
         if t.vantage != cfg.server.vantage {
+            entry.remote = t.cfg.mode == config::TraceMode::OnAlert;
             capture_entries.push(entry);
             let spec = rl_fed::assign::TraceSpec {
                 host: t.host.clone(),
@@ -510,6 +512,12 @@ pub(crate) async fn serve(
                     .is_ok()
             }),
             event: Arc::new(move |e| event_tx.try_send(Input::Event(e)).is_ok()),
+            agent_run: agents.as_ref().map(|l| {
+                let control = l.control.clone();
+                let run: crate::capture::AgentRun =
+                    Arc::new(move |agent, raw, for_ms| control.trace_run(agent, raw, for_ms));
+                run
+            }),
         });
     }
     alerting.set_captures(captures.clone());
@@ -1025,8 +1033,9 @@ impl TracePlan {
 /// The traces, a `both` target once per family: this vantage's first,
 /// continuous and on_alert (its budget is checked with the configuration;
 /// on_alert traces start with alerts, §21.9 P12), then each agent's
-/// continuous ones (§21.9 P10), whose targets past `max_trace_targets`
-/// are not traced.
+/// (§21.9 P10; on_alert ones run when the server says), whose targets
+/// past `max_trace_targets` are not traced: an agent's on_alert traces
+/// count as if they ran.
 fn trace_plans(cfg: &Config, agents: &[String]) -> Vec<TracePlan> {
     let mut out = Vec::new();
     let mut add = |vantage: &str, t: &config::TargetConfig| {
@@ -1061,16 +1070,6 @@ fn trace_plans(cfg: &Config, agents: &[String]) -> Vec<TracePlan> {
             .filter(|t| t.measured_by(agent, &cfg.server.vantage))
             .filter(|t| t.trace.is_some())
         {
-            if t.trace
-                .is_some_and(|c| c.mode == config::TraceMode::OnAlert)
-            {
-                eprintln!(
-                    "routelith server: warning: agent {agent}: target {:?} is not traced: \
-                     agents do not run trace = \"on_alert\" yet",
-                    t.id
-                );
-                continue;
-            }
             if traced >= cfg.server.max_trace_targets {
                 eprintln!(
                     "routelith server: warning: agent {agent}: target {:?} is not traced, \

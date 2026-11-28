@@ -247,6 +247,8 @@ pub struct AgentListener {
     pub board: Arc<Board>,
     /// Problems found at start-up that did not stop it, for the log.
     pub notes: Vec<String>,
+    /// Messages to connected agents.
+    pub control: AgentControl,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -363,6 +365,9 @@ pub async fn bind(opts: ServerOptions) -> Result<AgentListener, FedError> {
         next_id: Arc::new(AtomicU64::new(1)),
     };
     let ca_sha256 = svc.ca.fingerprint();
+    let control = AgentControl {
+        active: svc.active.clone(),
+    };
     let serve = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .http2_keepalive_interval(Some(Duration::from_secs(30)))
@@ -377,6 +382,7 @@ pub async fn bind(opts: ServerOptions) -> Result<AgentListener, FedError> {
         events,
         board,
         notes: seen_note.into_iter().collect(),
+        control,
         tasks: vec![accept, serve],
     })
 }
@@ -437,8 +443,47 @@ impl AsyncWrite for TlsConn {
     }
 }
 
-/// Streams by agent name: (stream id, a signal that ends it).
-type Active = Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>;
+/// Where a stream's server messages go.
+type Outbound = mpsc::Sender<Result<ServerMessage, Status>>;
+
+/// Streams by agent name: (stream id, a signal that ends it, its
+/// outbound messages).
+type Active = Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>, Outbound)>>>;
+
+/// Sends connected agents messages outside the snapshot.
+#[derive(Clone)]
+pub struct AgentControl {
+    active: Active,
+}
+
+impl std::fmt::Debug for AgentControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentControl").finish_non_exhaustive()
+    }
+}
+
+impl AgentControl {
+    /// Tell `agent` to run its on_alert trace `raw_series` for `for_ms`
+    /// from now, or to stop it (0) (§21.9 P12). Whether it was queued: not
+    /// if the agent is not connected or its stream is full.
+    pub fn trace_run(&self, agent: &str, raw_series: u64, for_ms: u32) -> bool {
+        let out = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(agent)
+            .map(|(_, _, out)| out.clone());
+        out.is_some_and(|out| {
+            out.try_send(Ok(ServerMessage {
+                msg: Some(pb::server_message::Msg::TraceRun(pb::TraceRun {
+                    raw_series,
+                    for_ms,
+                })),
+            }))
+            .is_ok()
+        })
+    }
+}
 
 struct Svc {
     registry: Registry,
@@ -607,11 +652,11 @@ impl Agent for Svc {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        if let Some((_, older)) = self
+        if let Some((_, older, _)) = self
             .active
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(rec.name.clone(), (id, stop_tx))
+            .insert(rec.name.clone(), (id, stop_tx, out.clone()))
         {
             let _ = older.send(true);
         }
@@ -755,7 +800,7 @@ impl Agent for Svc {
             };
             {
                 let mut a = active.lock().unwrap_or_else(|p| p.into_inner());
-                if a.get(&name).is_some_and(|(i, _)| *i == id) {
+                if a.get(&name).is_some_and(|(i, _, _)| *i == id) {
                     a.remove(&name);
                 }
             }
@@ -855,7 +900,7 @@ async fn take_rounds(
 
 impl Svc {
     fn kick(&self, name: &str) {
-        if let Some((_, tx)) = self
+        if let Some((_, tx, _)) = self
             .active
             .lock()
             .unwrap_or_else(|p| p.into_inner())
