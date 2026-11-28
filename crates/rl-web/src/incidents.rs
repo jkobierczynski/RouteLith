@@ -325,9 +325,12 @@ pub fn build(
                     })
                 }
                 // A new route during the incident belongs to its story.
-                EventKind::IpChanged | EventKind::RouteChanged | EventKind::AsPathChanged => {
-                    mine && within
-                }
+                EventKind::IpChanged
+                | EventKind::RouteChanged
+                | EventKind::AsPathChanged
+                | EventKind::TraceStarted
+                | EventKind::TraceStopped
+                | EventKind::TraceSkipped => mine && within,
                 EventKind::ServerStarted | EventKind::ServerStopped => within,
                 // An agent's outage only matters to its own series' incidents;
                 // the timeline is per target, so these stay out.

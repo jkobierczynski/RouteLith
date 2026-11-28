@@ -9,8 +9,8 @@ shipped as one self-contained binary.
 (TCP/DNS/HTTP, rollups, web UI, services), M2 (alerts, outputs, reports)
 and M3 (agents) are done; M3.5 (path monitoring) has started with
 `routelith trace --report`, an unprivileged hop-by-hop trace,
-continuous traces from the server and from agents, and a path view
-(below). `routelith
+continuous traces from the server and from agents, a path view, and
+traces on alert with pinned captures (below). `routelith
 check icmp`, `check tcp`, `check dns` and
 `check http` work on Linux and Windows, and `routelith server` measures all
 four kinds of target. The server also answers HTTP on `127.0.0.1:8080`
@@ -228,7 +228,27 @@ hold = "10m"             # clears once the new path held this long (1m to 24h)
 destination over the last 20 sweeps, 0 for none) per trace;
 `prometheus_hops = true` in `[server]` adds each hop's
 `routelith_path_hop_loss_ratio` and `routelith_path_hop_rtt_seconds` with a
-`ttl` label. `trace = "on_alert"` comes in a later step.
+`ttl` label.
+
+`trace = "on_alert"` traces a target only while one of its alerts is
+raised: the trace starts within one `trace_interval` of the round that
+raised it (with the rest of that step) and stops `trace_hold` (10 min)
+after the alert clears, with `trace_started` and `trace_stopped` events
+(1102, 1103). Running on_alert traces count against `max_trace_targets`
+and `max_pps` with the continuous ones; one that would go over is not
+started, with a `trace_skipped` event (1104). In the path view of such a
+target an operator or admin can press "Trace now" to trace it for 10
+minutes (`POST /api/v1/paths/<target>/trace-now`, with `vantage` and
+`family` like the path API). Agents do not run on_alert traces yet.
+
+Every alert on a traced target pins its trace: the sweeps from one
+`trace_step` before the raise to `trace_hold` after the clear are copied
+to `data_dir/pinned/<id>/` once the span has ended and kept 400 days, long
+after the raw tier's 7, as evidence for an ISP ticket ("Trace now" pins its
+10 minutes too). The path view lists them under "Pinned captures" with
+their hop table and a download; `GET /api/v1/pinned` lists them (`target`,
+`vantage`, `family` filter), `GET /api/v1/pinned/<id>` gives a pin's hop
+table and `GET /api/v1/pinned/<id>/sweeps` every sweep as JSON.
 
 History from SmokePing comes over with `routelith ctl import smokeping`,
 with the server stopped. It reads `rrdtool dump` XML, so the RRD files can

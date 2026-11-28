@@ -1351,6 +1351,98 @@
     const hopGraphs = new Map(); // ttl -> graph
     const tableBox = el("section", { class: "hops-panel" }, el("p", { class: "muted", text: "Loading the hops…" }));
     const versionBox = el("section", { class: "versions events" });
+    const runBox = el("p", { class: "trace-run" });
+    const pinBox = el("section", { class: "pins events" });
+    let pins = [];
+
+    // An on_alert trace: whether it runs now, and "Trace now" (§21.9 P12).
+    function renderRun() {
+      if (trace.mode !== "on_alert") {
+        runBox.hidden = true;
+        return;
+      }
+      runBox.hidden = false;
+      const run = report && report.trace ? report.trace.running : trace.running;
+      const parts = [];
+      if (run) {
+        const why = run.reasons.length ? " for " + run.reasons.join(", ") : "";
+        const until = run.until_ms ? ", until " + fmtTime(run.until_ms, false) : ", until " + fmtStep(trace.hold_s || 600) + " after the alert clears";
+        parts.push(el("strong", { text: "Tracing since " + fmtTime(run.since_ms, false) + why + until + "." }));
+      } else {
+        parts.push(el("span", { text: "Traced on alert: not tracing now." }));
+      }
+      if (canSilence()) {
+        const msg = el("span", { class: "error", role: "alert" });
+        const btn = el("button", {
+          type: "button",
+          text: run ? "Trace 10 more minutes" : "Trace now",
+          title: "Trace this path for ten minutes and pin the sweeps",
+          onclick: async () => {
+            btn.disabled = true;
+            msg.textContent = "";
+            try {
+              await send("POST", "/api/v1/paths/" + encodeURIComponent(name) + "/trace-now?" + q);
+              await Promise.all([loadReport(), loadPins()]);
+            } catch (e) {
+              if (e instanceof LoginNeeded) throw e;
+              msg.textContent = " " + e.message;
+            } finally {
+              btn.disabled = false;
+            }
+          },
+        });
+        parts.push(" ", btn, msg);
+      }
+      runBox.replaceChildren(...parts);
+    }
+
+    async function loadPins() {
+      const d = await getJson("/api/v1/pinned?target=" + encodeURIComponent(name) + "&" + q);
+      if (gen !== generation) return;
+      pins = d.pinned;
+      renderPins();
+    }
+
+    function renderPins() {
+      if (!pins.length) {
+        pinBox.replaceChildren();
+        pinBox.hidden = true;
+        return;
+      }
+      pinBox.hidden = false;
+      const items = pins.slice(0, 20).map((p) => {
+        const what = p.rule ? "alert " + p.rule : "Trace now" + (p.by ? " by " + p.by : "");
+        const span = fmtTime(p.from_ms, true) + " – " + (p.to_ms ? fmtTime(p.to_ms, true) : "now");
+        const state =
+          p.sweeps !== null && p.sweeps !== undefined
+            ? p.sweeps + " sweeps kept"
+            : !p.to_ms
+              ? "open while the alert is raised"
+              : p.to_ms > Date.now()
+                ? "tracing"
+                : "being copied";
+        return el(
+          "li",
+          { "data-pin": p.id },
+          el("strong", { text: what }),
+          el("span", { class: "muted", text: " " + span + " · " + state + " " }),
+          el("button", {
+            class: "link",
+            type: "button",
+            text: "Show",
+            title: "Hop table and graphs for this span",
+            onclick: () => graphOpts().onBrush(p.from_ms, p.to_ms || Date.now()),
+          }),
+          " ",
+          el("a", { href: "/api/v1/pinned/" + encodeURIComponent(p.id) + "/sweeps", text: "Download", title: "Every sweep of this span as JSON, for a ticket" })
+        );
+      });
+      pinBox.replaceChildren(
+        el("h2", { text: "Pinned captures" }),
+        el("p", { class: "muted", text: "The sweeps of each alert on this path, from a step before it was raised to the hold after it cleared, kept 400 days; newest first." }),
+        el("ul", { class: "pins-list" }, ...items)
+      );
+    }
 
     function redraw() {
       if (dest) dest.draw();
@@ -1364,6 +1456,7 @@
       report = d;
       reportFor = f;
       renderTable();
+      renderRun();
       redraw();
     }
 
@@ -1554,16 +1647,20 @@
       ),
       otherLinks.length ? el("p", { class: "muted" }, "Also traced: ", ...otherLinks.flatMap((a, i) => (i ? [", ", a] : [a]))) : null,
       el("div", { class: "controls" }, ranges),
+      runBox,
       lossLegend(),
       destBox,
       tableBox,
       hopBox,
       versionBox,
+      pinBox,
       ].filter(Boolean)
     );
+    renderRun();
+    renderPins();
     async function refresh() {
       const live = !state.focus;
-      await Promise.all([loadVersions(), live || reportFor !== state.focus || !report ? loadReport() : null]);
+      await Promise.all([loadVersions(), loadPins(), live || reportFor !== state.focus || !report ? loadReport() : null]);
       if (gen !== generation) return;
       ensureDest();
       if (!hopGraphs.size && state.hops.length) renderHopGraphs();

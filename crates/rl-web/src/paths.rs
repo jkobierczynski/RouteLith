@@ -21,7 +21,7 @@ use rl_path::version::{HopHealth, PathVersion};
 const DEFAULT_WINDOW_MS: i64 = 10 * 60_000;
 /// How long a request waits for reverse DNS names it has not seen before;
 /// names still out are left empty (and are there on the next request).
-const RDNS_WAIT: Duration = Duration::from_millis(1500);
+pub(crate) const RDNS_WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Serialize)]
 struct TraceJson<'a> {
@@ -34,12 +34,19 @@ struct TraceJson<'a> {
     interval_ms: u64,
     step_s: u64,
     max_ttl: u8,
+    hold_s: u64,
     raw_series: u64,
     /// TTL 1 first.
     hop_series: Vec<u64>,
+    /// An on_alert trace running now (§21.9 P12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running: Option<crate::captures::TraceRun>,
 }
 
-fn trace_json(t: &TraceInfo) -> TraceJson<'_> {
+fn trace_json<'a>(
+    t: &'a TraceInfo,
+    runs: &HashMap<u64, crate::captures::TraceRun>,
+) -> TraceJson<'a> {
     TraceJson {
         target: &t.target,
         vantage: &t.vantage,
@@ -50,14 +57,21 @@ fn trace_json(t: &TraceInfo) -> TraceJson<'_> {
         interval_ms: t.interval_ms,
         step_s: t.step_ms / 1000,
         max_ttl: t.max_ttl,
+        hold_s: t.hold_ms / 1000,
         raw_series: t.raw_series,
         hop_series: t.hops.iter().map(|h| h.id).collect(),
+        running: runs.get(&t.raw_series).cloned(),
     }
+}
+
+fn runs(s: &AppState) -> HashMap<u64, crate::captures::TraceRun> {
+    s.captures.as_ref().map(|c| c.runs()).unwrap_or_default()
 }
 
 /// `GET /api/v1/paths`: every trace.
 pub(crate) async fn list(State(s): State<Arc<AppState>>) -> Response {
-    let list: Vec<TraceJson<'_>> = s.traces.iter().map(trace_json).collect();
+    let runs = runs(&s);
+    let list: Vec<TraceJson<'_>> = s.traces.iter().map(|t| trace_json(t, &runs)).collect();
     Json(serde_json::json!({ "paths": list })).into_response()
 }
 
@@ -75,7 +89,7 @@ pub(crate) struct PathQuery {
 /// The trace of `target` from `vantage` (default this server's) and
 /// `family` (default the only one, else v4).
 #[allow(clippy::result_large_err)] // the error is the response itself
-fn find(
+pub(crate) fn find(
     s: &AppState,
     target: &str,
     vantage: Option<&str>,
@@ -142,7 +156,7 @@ pub(crate) async fn path(
         report.enrich(&info);
     }
     Json(serde_json::json!({
-        "trace": trace_json(&trace),
+        "trace": trace_json(&trace, &runs(&s)),
         "from": report.from_ms,
         "to": report.to_ms,
         "source": report.source,
@@ -246,7 +260,7 @@ pub(crate) async fn versions(
         })
         .collect();
     Json(serde_json::json!({
-        "trace": trace_json(&trace),
+        "trace": trace_json(&trace, &runs(&s)),
         "versions": json,
     }))
     .into_response()

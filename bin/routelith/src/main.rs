@@ -8,6 +8,7 @@
 mod agent;
 mod alerting;
 mod calibrate;
+mod capture;
 mod check;
 mod health;
 mod import;

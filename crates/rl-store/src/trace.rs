@@ -351,6 +351,34 @@ pub fn read_trace(
     Ok(out)
 }
 
+/// Copy the sweeps of `series` with `from_ms <= ts_ms < to_ms` from the
+/// trace tier of `dir` into a sealed trace tier of their own under `dest`
+/// (§21.9 P12: a pinned capture), read back with
+/// `read_trace(dest, series, ..)`. Whatever `dest` held of the series is
+/// replaced. Returns the number of sweeps copied.
+pub fn pin_trace(
+    dir: &Path,
+    series: u64,
+    from_ms: i64,
+    to_ms: i64,
+    dest: &Path,
+) -> Result<usize, StoreError> {
+    let records = read_trace(dir, series, from_ms, to_ms)?;
+    let tdir = trace_dir(dest, series);
+    match std::fs::remove_dir_all(&tdir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Retention does not apply: every day is appended "on its own day".
+    let mut log = TraceLog::open(dest, i64::from(i32::MAX))?;
+    for r in &records {
+        log.append(series, r, r.ts_ms)?;
+    }
+    log.seal_all()?;
+    Ok(records.len())
+}
+
 /// What [`TraceLog::append`] did with a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceAppended {
@@ -668,6 +696,17 @@ impl TraceLog {
         Ok(())
     }
 
+    /// Sync and seal every open day, today's too.
+    fn seal_all(&mut self) -> Result<(), StoreError> {
+        self.sync()?;
+        let days: Vec<(u64, i64)> = self.open.keys().copied().collect();
+        self.open.clear();
+        for (series, day) in days {
+            self.seal(series, day)?;
+        }
+        Ok(())
+    }
+
     /// Sync and close every open day.
     pub fn close(mut self) -> Result<(), StoreError> {
         self.sync()
@@ -721,6 +760,38 @@ mod tests {
                 },
             ],
         )
+    }
+
+    #[test]
+    fn a_pinned_span_is_copied_sealed_and_outlives_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = dir.path().join("pinned").join("a");
+        let t0 = DAY * DAY_MS + DAY_MS - 5_000;
+        let mut log = TraceLog::open(dir.path(), 1).unwrap();
+        // Over midnight, and one sweep outside the span on each side.
+        for i in 0..6 {
+            log.append(7, &sample(t0 + i * 2_500), t0 + i * 2_500)
+                .unwrap();
+        }
+        log.sync().unwrap();
+        let (from, to) = (t0 + 2_500, t0 + 12_500);
+        let want = read_trace(dir.path(), 7, from, to).unwrap();
+        assert_eq!(want.len(), 4);
+        assert_eq!(pin_trace(dir.path(), 7, from, to, &pinned).unwrap(), 4);
+        assert!(day_path(&pinned, 7, DAY, true).exists());
+        assert!(day_path(&pinned, 7, DAY + 1, true).exists());
+        assert!(!day_path(&pinned, 7, DAY + 1, false).exists());
+        assert_eq!(read_trace(&pinned, 7, 0, i64::MAX / 2).unwrap(), want);
+        // Pinning again replaces the copy.
+        assert_eq!(
+            pin_trace(dir.path(), 7, from, from + 1, &pinned).unwrap(),
+            1
+        );
+        assert_eq!(read_trace(&pinned, 7, 0, i64::MAX / 2).unwrap(), want[..1]);
+        // The raw tier expires; the pinned copy stays.
+        log.maintain(t0 + 5 * DAY_MS).unwrap();
+        assert!(read_trace(dir.path(), 7, from, to).unwrap().is_empty());
+        assert_eq!(read_trace(&pinned, 7, 0, i64::MAX / 2).unwrap().len(), 1);
     }
 
     #[test]

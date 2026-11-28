@@ -97,13 +97,23 @@ fn summary(cfg: &Config, warnings: usize) -> String {
                 .is_some_and(|c| c.mode == config::TraceMode::Continuous)
         })
         .count();
+    let on_alert = cfg
+        .targets
+        .iter()
+        .filter(|t| {
+            t.trace
+                .is_some_and(|c| c.mode == config::TraceMode::OnAlert)
+        })
+        .count();
     format!(
         "OK: {} target{}{}, {series} series, {}{pps:.1} of {} packets/s on average, vantage {:?}{}",
         cfg.targets.len(),
         if cfg.targets.len() == 1 { "" } else { "s" },
-        match traced {
-            0 => String::new(),
-            n => format!(" ({n} traced)"),
+        match (traced, on_alert) {
+            (0, 0) => String::new(),
+            (n, 0) => format!(" ({n} traced)"),
+            (0, m) => format!(" ({m} traced on alert)"),
+            (n, m) => format!(" ({n} traced, {m} on alert)"),
         },
         match cfg.alerts.len() {
             0 => String::new(),

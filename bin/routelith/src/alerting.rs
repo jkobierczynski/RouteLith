@@ -79,6 +79,8 @@ pub(crate) struct Alerting {
     /// The agents' connections, for correlated rules (§21.7 G13): a
     /// disconnected agent's vantage does not count.
     agents: Option<Arc<rl_fed::status::Board>>,
+    /// On-alert traces and pinned captures (§21.9 P12).
+    captures: Option<Arc<crate::capture::Captures>>,
     /// Now, Unix milliseconds (replaced in tests).
     clock: fn() -> i64,
 }
@@ -164,6 +166,7 @@ pub(crate) fn start(
         clock: wall_clock_ms,
         outputs,
         agents,
+        captures: None,
     };
 
     // Alerts left raised: keep them, or clear those whose rule is gone.
@@ -362,9 +365,69 @@ impl Alerting {
         }
     }
 
+    /// Hand raises and clears to `c` from now on, starting with the
+    /// alerts still raised from the last run.
+    pub(crate) fn set_captures(&mut self, c: Arc<crate::capture::Captures>) {
+        let raised: Vec<crate::capture::AlertNote> = self
+            .engine
+            .active()
+            .iter()
+            .filter_map(|a| {
+                let k = self.keys.get(&a.series)?;
+                Some(crate::capture::AlertNote {
+                    raised: true,
+                    series: a.series,
+                    rule: a.rule.clone(),
+                    vantages: if a.vantages.is_empty() {
+                        vec![k.vantage.clone()]
+                    } else {
+                        a.vantages.clone()
+                    },
+                    target: k.target.clone(),
+                    family: k.family.clone(),
+                    // Still raised now: not late.
+                    t_ms: (self.clock)(),
+                    since_ms: a.since_ms,
+                })
+            })
+            .collect();
+        for e in c.restore(&raised, (self.clock)()) {
+            self.record(e);
+        }
+        self.captures = Some(c);
+    }
+
+    /// Tell the captures about a raise or clear.
+    fn capture(&mut self, t: &Transition) {
+        let Some(c) = self.captures.clone() else {
+            return;
+        };
+        let Some(k) = self.keys.get(&t.series) else {
+            return;
+        };
+        let note = crate::capture::AlertNote {
+            raised: t.raised,
+            series: t.series,
+            rule: t.rule.clone(),
+            vantages: if t.vantages.is_empty() {
+                vec![k.vantage.clone()]
+            } else {
+                t.vantages.clone()
+            },
+            target: k.target.clone(),
+            family: k.family.clone(),
+            t_ms: t.ts_ms,
+            since_ms: t.since_ms,
+        };
+        for e in c.alert(&note, (self.clock)()) {
+            self.record(e);
+        }
+    }
+
     /// Log and send raises and clears, and show the alerts raised now.
     fn apply(&mut self, transitions: Vec<Transition>) {
         for t in transitions {
+            self.capture(&t);
             self.board.count(t.raised);
             let key = (t.series, t.rule.clone());
             let quiet = if t.raised {

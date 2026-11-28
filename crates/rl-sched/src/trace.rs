@@ -184,6 +184,20 @@ pub async fn run_trace(
     let mut last_error: Option<String> = None;
     let mut steps = JoinSet::new();
     let mut slot = next_slot(wall_us(), step, offset);
+    // An on_alert trace starts now (§21.9 P12), with the rest of the
+    // current step: fewer sweeps, under the step's own start.
+    let mut first: Option<u32> = None;
+    if job.cfg.mode == rl_core::config::TraceMode::OnAlert {
+        let interval_us = i64::try_from(job.cfg.interval.as_micros())
+            .unwrap_or(i64::MAX)
+            .max(1);
+        let left = (slot - wall_us()).max(0);
+        let k = u32::try_from((left + interval_us - 1) / interval_us).unwrap_or(n);
+        if k > 0 && slot - step_us > 0 {
+            first = Some(k.min(n));
+            slot -= step_us;
+        }
+    }
     loop {
         loop {
             if *shutdown.borrow() {
@@ -204,8 +218,10 @@ pub async fn run_trace(
         let now = wall_us();
         if now - slot > step_us {
             slot = next_slot(now, step, offset);
+            first = None;
             continue;
         }
+        let this_n = first.take().unwrap_or(n);
         let start = system_time(slot);
         slot += step_us;
 
@@ -252,7 +268,7 @@ pub async fn run_trace(
         steps.spawn(async move {
             let raw = job.raw_series;
             let dest = t.dest();
-            let done = run_step(t, session, n, move |s| {
+            let done = run_step(t, session, this_n, move |s| {
                 let _ = sweeps(raw, s);
             })
             .await;

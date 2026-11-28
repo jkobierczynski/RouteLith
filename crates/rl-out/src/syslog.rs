@@ -49,12 +49,15 @@ fn severity(kind: EventKind) -> u8 {
         | EventKind::AgentRevoked
         | EventKind::AgentClockSkew
         | EventKind::AgentRoundsLost
-        | EventKind::AsPathChanged => 4, // warning
+        | EventKind::AsPathChanged
+        | EventKind::TraceSkipped => 4, // warning
         EventKind::AlertCleared
         | EventKind::IpChanged
         | EventKind::AgentConnected
         | EventKind::AgentClockOk
-        | EventKind::RouteChanged => 5, // notice
+        | EventKind::RouteChanged
+        | EventKind::TraceStarted
+        | EventKind::TraceStopped => 5, // notice
         EventKind::ServerStarted
         | EventKind::ServerStopped
         | EventKind::AgentEnrolled

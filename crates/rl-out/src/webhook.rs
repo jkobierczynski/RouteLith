@@ -412,6 +412,9 @@ pub(crate) fn title(e: &Event) -> String {
         EventKind::AgentRoundsLost => "agent rounds lost",
         EventKind::RouteChanged => "route changed",
         EventKind::AsPathChanged => "AS path changed",
+        EventKind::TraceStarted => "trace started",
+        EventKind::TraceStopped => "trace stopped",
+        EventKind::TraceSkipped => "trace skipped",
         EventKind::Unknown => "event",
     };
     let rule = e

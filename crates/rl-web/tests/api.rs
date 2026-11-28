@@ -104,6 +104,7 @@ fn add_trace(dir: &std::path::Path, w: &mut Writer) -> rl_web::TraceInfo {
         interval_ms: 2500,
         step_ms: 60_000,
         max_ttl: 2,
+        hold_ms: 600_000,
         raw_series: ids[0],
         hops,
     }
@@ -360,6 +361,7 @@ fn fixture() -> Fixture {
         enricher: Some(enricher(dir.path())),
         paths,
         prometheus_hops: true,
+        captures: None,
     };
     Fixture {
         _dir: dir,

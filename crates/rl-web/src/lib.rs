@@ -13,6 +13,7 @@ pub mod agents;
 mod alerts;
 mod api;
 pub mod auth;
+pub mod captures;
 mod host;
 pub mod incidents;
 mod metrics;
@@ -173,6 +174,9 @@ pub struct AppState {
     pub paths: Arc<PathBoard>,
     /// Per-hop loss and RTT on `/metrics` (`prometheus_hops`).
     pub prometheus_hops: bool,
+    /// On-alert traces and pinned captures (§21.9 P12); `None` without
+    /// traces.
+    pub captures: Option<Arc<dyn captures::Captures>>,
 }
 
 /// One traced target and family.
@@ -188,6 +192,8 @@ pub struct TraceInfo {
     pub interval_ms: u64,
     pub step_ms: u64,
     pub max_ttl: u8,
+    /// How long an on_alert trace runs on after its alert clears.
+    pub hold_ms: u64,
     /// The raw sweeps' series.
     pub raw_series: u64,
     /// The hop series, TTL 1 first.
@@ -219,6 +225,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/paths", get(paths::list))
         .route("/api/v1/paths/{target}", get(paths::path))
         .route("/api/v1/paths/{target}/versions", get(paths::versions))
+        .route(
+            "/api/v1/paths/{target}/trace-now",
+            post(captures::trace_now),
+        )
+        .route("/api/v1/pinned", get(captures::list))
+        .route("/api/v1/pinned/{id}", get(captures::pin))
+        .route("/api/v1/pinned/{id}/sweeps", get(captures::sweeps))
         .route("/api/v1/health", get(host::history))
         .route("/api/v1/alerts", get(alerts::alerts))
         .route("/api/v1/events", get(alerts::events))

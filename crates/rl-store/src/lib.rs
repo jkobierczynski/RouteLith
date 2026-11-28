@@ -48,7 +48,8 @@ pub use reader::{GraphRounds, Reader, Resolution, VerifyReport};
 pub use rollup::{GRAPH_SAMPLES, QUANTILES, RollupPoint, Tier, quantiles};
 pub use round::{ErrorCounts, FLAG_CLOCK_STEP, StoredRound};
 pub use trace::{
-    RTT_UNIT_US, TraceAppended, TraceHop, TraceLog, TraceRecord, TraceStats, read_trace, trace_dir,
+    RTT_UNIT_US, TraceAppended, TraceHop, TraceLog, TraceRecord, TraceStats, pin_trace, read_trace,
+    trace_dir,
 };
 pub use writer::{
     Appended, ImportReport, ImportedHistory, Recovery, Writer, WriterOptions, WriterStats,

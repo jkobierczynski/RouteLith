@@ -120,6 +120,7 @@ fn fixture_with(
         enricher: None,
         paths: Arc::default(),
         prometheus_hops: false,
+        captures: None,
     };
     Fixture {
         router: rl_web::router(Arc::new(state)),
