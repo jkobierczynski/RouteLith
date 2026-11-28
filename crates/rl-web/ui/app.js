@@ -1,7 +1,7 @@
 // Routelith web UI (architecture doc §20): an overview matrix with the
 // alerts raised now, a target view of canvas smoke graphs (one per
-// vantage) with the target's events, and the agents page (§21.7 G12),
-// read from /api/v1. Plain JavaScript with no
+// vantage) with the target's events, a traced target's path view (§21.9
+// P14) and the agents page (§21.7 G12), read from /api/v1. Plain JavaScript with no
 // build step; the server embeds this file. Once the server has users, a
 // login form comes first (doc §21.5 F11); the session is a cookie the
 // page cannot read, and writes carry its CSRF token.
@@ -302,6 +302,27 @@
     const params = new URLSearchParams(query || "");
     if (path === "/login") return { view: "login" };
     if (path === "/agents") return { view: "agents" };
+    const pm = path.match(/^\/path\/(.+)$/);
+    if (pm) {
+      let name;
+      try {
+        name = decodeURIComponent(pm[1]);
+      } catch (_) {
+        name = pm[1];
+      }
+      const num = (k) => (/^\d+$/.test(params.get(k) || "") ? Number(params.get(k)) : null);
+      const from = num("from");
+      const to = num("to");
+      return {
+        view: "path",
+        name,
+        vantage: params.get("vantage") || null,
+        family: params.get("family") || null,
+        range: RANGES.includes(params.get("range")) ? params.get("range") : "3h",
+        focus: from !== null && to !== null && to > from ? [from, to] : null,
+        hops: (params.get("hops") || "").split(",").filter((x) => /^\d+$/.test(x)).map(Number),
+      };
+    }
     const m = path.match(/^\/target\/(.+)$/);
     if (m) {
       let name;
@@ -324,6 +345,23 @@
     return "#/target/" + encodeURIComponent(name) + (qs ? "?" + qs : "");
   }
 
+  // The path view of a trace: `o` has vantage, family, range, focus
+  // ([from, to] or null for the last ten minutes) and hops (TTLs shown as
+  // timelines).
+  function pathHref(name, o) {
+    const q = new URLSearchParams();
+    if (o.vantage) q.set("vantage", o.vantage);
+    if (o.family) q.set("family", o.family);
+    if (o.range && o.range !== "3h") q.set("range", o.range);
+    if (o.focus) {
+      q.set("from", String(Math.floor(o.focus[0])));
+      q.set("to", String(Math.ceil(o.focus[1])));
+    }
+    if (o.hops && o.hops.length) q.set("hops", o.hops.join(","));
+    const qs = q.toString();
+    return "#/path/" + encodeURIComponent(name) + (qs ? "?" + qs : "");
+  }
+
   async function route() {
     stop();
     const r = parseHash();
@@ -335,6 +373,7 @@
       await loadSeries();
       if (gen !== generation) return;
       if (r.view === "target") await showTarget(r.name, r.range, r.shared, gen);
+      else if (r.view === "path") await showPath(r, gen);
       else if (r.view === "agents") await showAgents(gen);
       else await showOverview(gen);
     } catch (e) {
@@ -1140,6 +1179,20 @@
       for (const g of graphs) g.setAgent(by.get(g.vantage), now);
     }
     const graphs = list.map((s) => makeGraph(s, range, gen, hosts.get(s.vantage)));
+    // Links to the path view of each of this target's traces (§21.9 P14).
+    const pathLinks = el("p", { class: "path-links", hidden: true });
+    getJson("/api/v1/paths")
+      .then((d) => {
+        if (gen !== generation) return;
+        const mine = d.paths.filter((t) => t.target === name);
+        if (!mine.length) return;
+        const links = mine.map((t) =>
+          el("a", { href: pathHref(name, { vantage: t.vantage === serverVantage ? null : t.vantage, family: mine.length > 1 ? t.family : null }), text: t.family + " from " + t.vantage })
+        );
+        pathLinks.replaceChildren("Path, hop by hop: ", ...links.flatMap((a, i) => (i ? [" · ", a] : [a])));
+        pathLinks.hidden = false;
+      })
+      .catch(() => {});
     const eventPanel = el("section", { class: "events", hidden: true });
     async function loadEvents() {
       const to = Date.now();
@@ -1161,6 +1214,7 @@
         { class: "muted" },
         "group " + first.group + " · " + first.probe + " · " + (first.url || first.host) + " · every " + fmtStep(first.step_s) + ", " + first.pings + " samples per round"
       ),
+      pathLinks,
       el("div", { class: "controls" }, ranges, yToggle),
       lossLegend(),
       ...graphs.map((g) => g.root),
@@ -1178,6 +1232,335 @@
         for (const g of graphs) g.setTop(top);
       }
       const failed = results.find((r) => r.status === "rejected");
+      if (failed) throw failed.reason;
+    }
+    poll(gen, refresh, GRAPH_REFRESH_MS);
+  }
+
+  // ---------- path view (§21.9 P14) ----------
+
+  // A hop's responders: name (or address), address, ECMP share, class.
+  function responderLines(h) {
+    if (!h.responders.length) return [el("span", { class: "muted", text: h.received ? "(not kept)" : "no answer" })];
+    return h.responders.map((x) =>
+      el(
+        "div",
+        { class: "responder" },
+        el("span", { text: x.rdns || x.addr }),
+        x.rdns ? el("span", { class: "muted", text: " " + x.addr }) : null,
+        h.responders.length > 1 ? el("span", { class: "muted", text: " " + Math.round(x.share_pct) + " %" }) : null,
+        x.class && x.class !== "public" ? el("span", { class: "badge", text: x.class.replace("_", " ") }) : null
+      )
+    );
+  }
+
+  function asnLines(h) {
+    const seen = new Set();
+    const out = [];
+    for (const x of h.responders) {
+      if (!x.asn || seen.has(x.asn)) continue;
+      seen.add(x.asn);
+      out.push(el("div", { text: "AS" + x.asn + (x.org ? " " + x.org : "") }));
+    }
+    return out.length ? out : [el("span", { class: "muted", text: "–" })];
+  }
+
+  function asText(p) {
+    return p && p.length ? p.map((a) => "AS" + a).join(" ") : "unknown";
+  }
+
+  function hopsText(hops) {
+    return hops.map((h) => (h.length ? h.join(" | ") : "*")).join("  ›  ");
+  }
+
+  // What changed from version `a` to `b`, hop by hop.
+  function versionDiff(a, b) {
+    const out = [];
+    for (let i = 0; i < Math.max(a.hops.length, b.hops.length); i++) {
+      const x = a.hops[i] || [];
+      const y = b.hops[i] || [];
+      const same = x.length === y.length && x.every((r) => y.includes(r));
+      if (!same) out.push("hop " + (i + 1) + ": " + (x.join(" | ") || "none") + " → " + (y.join(" | ") || "none"));
+    }
+    return out.join("; ") || "same hops";
+  }
+
+  async function showPath(r, gen) {
+    const name = r.name;
+    crumbs.replaceChildren(
+      el("a", { href: "#/", text: "Overview" }),
+      el("span", { text: "›" }),
+      el("a", { href: targetHref(name), text: name }),
+      el("span", { text: "›" }),
+      el("span", { text: "Path" })
+    );
+    document.title = name + " path · Routelith";
+    const all = (await getJson("/api/v1/paths")).paths.filter((t) => t.target === name);
+    if (gen !== generation) return;
+    const vantage = r.vantage || serverVantage;
+    const mine = all.filter((t) => t.vantage === vantage);
+    const trace = r.family
+      ? mine.find((t) => t.family === r.family)
+      : mine.length === 1
+        ? mine[0]
+        : mine.find((t) => t.family === "v4") || mine[0];
+    const others = (t) =>
+      all
+        .filter((o) => o !== t)
+        .map((o) => el("a", { href: pathHref(name, { vantage: o.vantage, family: o.family }), text: o.family + " from " + o.vantage }));
+    if (!trace) {
+      const links = others(null);
+      app.replaceChildren(
+        el("p", { class: "note" }, "No trace of " + name + " from " + vantage + "." + (links.length ? " Traced: " : ""), ...links.flatMap((a, i) => (i ? [", ", a] : [a])))
+      );
+      return;
+    }
+    const state = { range: r.range, focus: r.focus, hops: r.hops.filter((t) => t >= 1 && t <= trace.hop_series.length) };
+    const q = "vantage=" + encodeURIComponent(trace.vantage) + "&family=" + encodeURIComponent(trace.family);
+    const here = (o) => pathHref(name, Object.assign({ vantage: r.vantage, family: r.family, range: state.range, focus: state.focus, hops: state.hops }, o));
+    // The focus window and hops shown live in the address, for a link;
+    // changing them does not reload the view.
+    const sync = () => history.replaceState(null, "", here({}));
+    let report = null;
+    let versions = [];
+    let reportFor = null; // the focus the report was read for
+    const noHost = { data: null };
+    const graphOpts = (title) => ({
+      title,
+      markers: () => versions.slice(1).map((v) => ({ t: v.first_ms, label: "v" + v.version })),
+      brush: () => state.focus || (report ? [report.from, report.to] : null),
+      onBrush: (a, b) => {
+        state.focus = [a, b];
+        sync();
+        loadReport().catch(() => {});
+        redraw();
+      },
+    });
+    const sObj = (id) => ({ id, target: name, family: trace.family, vantage: trace.vantage });
+    let dest = null;
+    const destBox = el("div");
+    const hopBox = el("div", { class: "hop-graphs" });
+    const hopGraphs = new Map(); // ttl -> graph
+    const tableBox = el("section", { class: "hops-panel" }, el("p", { class: "muted", text: "Loading the hops…" }));
+    const versionBox = el("section", { class: "versions events" });
+
+    function redraw() {
+      if (dest) dest.draw();
+      for (const g of hopGraphs.values()) g.draw();
+    }
+
+    async function loadReport() {
+      const f = state.focus;
+      const d = await getJson("/api/v1/paths/" + encodeURIComponent(name) + "?" + q + (f ? "&from=" + Math.floor(f[0]) + "&to=" + Math.ceil(f[1]) : ""));
+      if (gen !== generation || f !== state.focus) return;
+      report = d;
+      reportFor = f;
+      renderTable();
+      redraw();
+    }
+
+    async function loadVersions() {
+      const d = await getJson("/api/v1/paths/" + encodeURIComponent(name) + "/versions?" + q);
+      if (gen !== generation) return;
+      versions = d.versions;
+      renderVersions();
+      redraw();
+    }
+
+    function toggleHop(ttl) {
+      const i = state.hops.indexOf(ttl);
+      if (i >= 0) state.hops.splice(i, 1);
+      else state.hops.push(ttl);
+      state.hops.sort((a, b) => a - b);
+      sync();
+      renderTable();
+      renderHopGraphs();
+    }
+
+    function hopTitle(ttl) {
+      const h = report && report.hops.find((x) => x.ttl === ttl);
+      const who = h && h.responders.length ? " · " + h.responders.map((x) => x.rdns || x.addr).join(", ") : "";
+      return "hop " + ttl + who;
+    }
+
+    function renderHopGraphs() {
+      for (const [ttl, g] of hopGraphs) {
+        if (!state.hops.includes(ttl)) {
+          g.root.remove();
+          hopGraphs.delete(ttl);
+        }
+      }
+      for (const ttl of state.hops) {
+        if (hopGraphs.has(ttl)) continue;
+        const g = makeGraph(sObj(trace.hop_series[ttl - 1]), state.range, gen, noHost, graphOpts(hopTitle(ttl)));
+        g.root.dataset.ttl = String(ttl);
+        hopGraphs.set(ttl, g);
+        g.load().catch(() => {});
+      }
+      hopBox.replaceChildren(...state.hops.map((t) => hopGraphs.get(t).root));
+    }
+
+    function renderTable() {
+      if (!report) return;
+      const live = !state.focus;
+      const counted = !report.hops.length
+        ? "nothing measured"
+        : report.source === "sweeps"
+          ? report.sweeps + " sweeps"
+          : report.rounds + " hop rounds (older than the kept sweeps: no responders, last or jitter)";
+      const head = el(
+        "div",
+        { class: "hops-head" },
+        el("h2", { text: "Hops" }),
+        el("span", { class: "muted", text: fmtTime(report.from, true) + " – " + fmtTime(report.to, report.to - report.from > 20 * 3600e3) + (live ? " (the last 10 minutes)" : "") + " · " + counted }),
+        live
+          ? null
+          : el("button", {
+              class: "link",
+              type: "button",
+              text: "Back to the last 10 minutes",
+              onclick: () => {
+                state.focus = null;
+                sync();
+                loadReport().catch(() => {});
+                redraw();
+              },
+            })
+      );
+      const cols = ["Hop", "Responders", "AS", "Loss", "Sent", "Min", "Median", "Avg", "Max", "Last", "Jitter"];
+      const tbody = el("tbody");
+      for (const h of report.hops) {
+        const shown = state.hops.includes(h.ttl);
+        const loss = h.sent ? h.loss_pct / 100 : 0;
+        const lossCell = el("td", { class: "num", text: h.sent ? fmtPct(loss) : "–" });
+        if (loss > 0) lossCell.style.color = css(lossToken(loss));
+        tbody.append(
+          el(
+            "tr",
+            {
+              class: shown ? "selected" : null,
+              tabindex: "0",
+              "aria-pressed": shown ? "true" : "false",
+              "data-ttl": h.ttl,
+              title: (shown ? "Hide" : "Show") + " the timeline of hop " + h.ttl,
+              onclick: () => toggleHop(h.ttl),
+              onkeydown: (ev) => {
+                if (ev.key === "Enter" || ev.key === " ") {
+                  ev.preventDefault();
+                  toggleHop(h.ttl);
+                }
+              },
+            },
+            el("td", { class: "num", text: String(h.ttl) + (h.is_dest ? " ◎" : "") }),
+            el("td", {}, ...responderLines(h)),
+            el("td", {}, ...asnLines(h)),
+            lossCell,
+            el("td", { class: "num", text: String(h.sent) }),
+            ...[h.min_us, h.median_us, h.avg_us, h.max_us, h.last_us, h.jitter_us].map((v) => el("td", { class: "num", text: fmtMs(v) }))
+          )
+        );
+      }
+      tableBox.replaceChildren(
+        head,
+        report.hops.length
+          ? el(
+              "div",
+              { class: "scroll" },
+              el("table", { class: "hops" }, el("thead", {}, el("tr", {}, ...cols.map((c) => el("th", { scope: "col", text: c })))), tbody)
+            )
+          : el("p", { class: "muted", text: "Nothing was measured in this window." }),
+        el("p", { class: "muted hint", text: "◎ the destination. Click a hop to add its timeline under the table; drag across a graph to choose the window of this table." })
+      );
+    }
+
+    function renderVersions() {
+      if (!versions.length) {
+        versionBox.replaceChildren(el("h2", { text: "Path versions" }), el("p", { class: "muted", text: "No path learned yet: it takes a few sweeps." }));
+        return;
+      }
+      const items = [];
+      for (let i = versions.length - 1; i >= 0 && items.length < 20; i--) {
+        const v = versions[i];
+        const prev = i > 0 ? versions[i - 1] : null;
+        const lines = [
+          el(
+            "div",
+            {},
+            el("strong", { text: "Version " + v.version + (v.current ? " (current)" : "") }),
+            el("span", { class: "muted", text: " seen " + fmtTime(v.first_ms, true) + " – " + fmtTime(v.last_ms, true) + (v.complete ? "" : ", destination not reached") }),
+            " ",
+            el("button", {
+              class: "link",
+              type: "button",
+              text: "Show",
+              title: "Hop table for ten minutes around the start of this version",
+              onclick: () => graphOpts().onBrush(v.first_ms - 5 * 60e3, v.first_ms + 5 * 60e3),
+            })
+          ),
+          el("div", { class: "mono", text: hopsText(v.hops) }),
+        ];
+        if (v.as_path) lines.push(el("div", { text: "AS path " + asText(v.as_path) }));
+        if (prev) {
+          const asChange =
+            v.as_path && prev.as_path && asText(v.as_path) !== asText(prev.as_path)
+              ? el("div", { class: "as-change", text: "AS path changed: " + asText(prev.as_path) + " → " + asText(v.as_path) })
+              : null;
+          lines.push(el("div", { class: "muted", text: "from version " + prev.version + ": " + versionDiff(prev, v) }), asChange);
+        }
+        items.push(el("li", { "data-version": v.version }, ...lines));
+      }
+      versionBox.replaceChildren(
+        ...[
+          el("h2", { text: "Path versions" }),
+          el("p", { class: "muted", text: "Each route change starts a version, marked on the graphs; newest first." }),
+          el("ul", { class: "versions-list" }, ...items),
+          versions.length > 20 ? el("p", { class: "muted", text: "The " + (versions.length - 20) + " older versions are in /api/v1/paths/" + name + "/versions." }) : null,
+        ].filter(Boolean)
+      );
+    }
+
+    // The destination's timeline: its hop series, from the last report.
+    function ensureDest() {
+      if (dest || !report) return;
+      const d = report.hops.find((h) => h.is_dest);
+      const ttl = d ? d.ttl : trace.hop_series.length;
+      dest = makeGraph(sObj(trace.hop_series[ttl - 1]), state.range, gen, noHost, graphOpts("destination " + trace.host + " (hop " + ttl + ")"));
+      dest.root.classList.add("dest");
+      destBox.replaceChildren(dest.root);
+    }
+
+    const ranges = el(
+      "div",
+      { class: "ranges", role: "group", "aria-label": "Time range" },
+      ...RANGES.map((x) => el("button", { type: "button", "aria-pressed": x === state.range ? "true" : "false", text: x, onclick: () => (location.hash = here({ range: x })) }))
+    );
+    const otherLinks = others(trace);
+    app.replaceChildren(
+      ...[
+      el("h1", { text: name + " path" }),
+      el(
+        "p",
+        { class: "muted" },
+        trace.family + " from " + trace.vantage + " · " + trace.host + " · " + trace.mode + " · a sweep every " + fmtStep(trace.interval_ms / 1000) + ", a round per hop every " + fmtStep(trace.step_s) + " · up to " + trace.max_ttl + " hops · ",
+        el("a", { href: targetHref(name), text: "target graphs" })
+      ),
+      otherLinks.length ? el("p", { class: "muted" }, "Also traced: ", ...otherLinks.flatMap((a, i) => (i ? [", ", a] : [a]))) : null,
+      el("div", { class: "controls" }, ranges),
+      lossLegend(),
+      destBox,
+      tableBox,
+      hopBox,
+      versionBox,
+      ].filter(Boolean)
+    );
+    async function refresh() {
+      const live = !state.focus;
+      await Promise.all([loadVersions(), live || reportFor !== state.focus || !report ? loadReport() : null]);
+      if (gen !== generation) return;
+      ensureDest();
+      if (!hopGraphs.size && state.hops.length) renderHopGraphs();
+      const results = await Promise.allSettled([dest, ...hopGraphs.values()].filter(Boolean).map((g) => g.load()));
+      const failed = results.find((x) => x.status === "rejected");
       if (failed) throw failed.reason;
     }
     poll(gen, refresh, GRAPH_REFRESH_MS);
@@ -1248,7 +1631,12 @@
     panel.replaceChildren(...items);
   }
 
-  function makeGraph(s, range, gen, host) {
+  // A smoke graph of series `s`. `opts` (the path view's): `title` for
+  // the head, `markers()` route changes as [{t, label}], `brush()` the
+  // focus window as [from, to] or null, and `onBrush(from, to)` called
+  // when a window is dragged (or clicked) on the graph.
+  function makeGraph(s, range, gen, host, opts) {
+    opts = opts || {};
     const canvas = el("canvas", { role: "img", "aria-label": "Smoke graph of " + s.target + " (" + s.family + ") from " + s.vantage });
     const tip = el("div", { class: "tip", hidden: true });
     const summary = el("div", { class: "summary", text: "Loading…" });
@@ -1260,7 +1648,7 @@
     const root = el(
       "section",
       { class: "graph", "data-series": s.id },
-      el("div", { class: "head" }, el("strong", { text: s.family + " from " + s.vantage }), agentNote, el("span", { class: "meta" }, "series " + s.id + " · ", svg)),
+      el("div", { class: "head" }, el("strong", { text: opts.title || s.family + " from " + s.vantage }), agentNote, el("span", { class: "meta" }, "series " + s.id + " · ", svg)),
       el("div", { class: "plot" }, canvas, tip),
       summary
     );
@@ -1433,6 +1821,71 @@
         }
         ctx.setLineDash([]);
       }
+
+      // The path view: route changes as solid lines, labelled at the top,
+      // and the focus window (or the one being dragged) shaded.
+      if (opts.markers) {
+        ctx.strokeStyle = css("--route");
+        ctx.fillStyle = css("--route");
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        let drawn = 0;
+        for (const m of opts.markers()) {
+          if (m.t < from || m.t >= to) continue;
+          drawn++;
+          const xx = Math.round(x(m.t)) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(xx, T);
+          ctx.lineTo(xx, T + ph);
+          ctx.stroke();
+          if (m.label) ctx.fillText(m.label, Math.min(xx + 3, L + pw - 30), T + 2);
+        }
+        canvas.dataset.markers = String(drawn);
+      }
+      const win = dragging ? [Math.min(dragging.a, dragging.b), Math.max(dragging.a, dragging.b)] : opts.brush ? opts.brush() : null;
+      if (win && win[1] > from && win[0] < to) {
+        const x0 = x(Math.max(win[0], from));
+        const x1 = x(Math.min(win[1], to));
+        ctx.fillStyle = css("--brush");
+        ctx.fillRect(x0, T, Math.max(2, x1 - x0), ph);
+        ctx.strokeStyle = css("--accent");
+        ctx.strokeRect(x0 + 0.5, T + 0.5, Math.max(2, x1 - x0) - 1, ph - 1);
+      }
+    }
+
+    // The time under a pointer position, inside the plot.
+    function timeAt(px) {
+      if (!layout) return null;
+      const f = Math.min(1, Math.max(0, (px - layout.L) / layout.pw));
+      return layout.from + f * (layout.to - layout.from);
+    }
+
+    // Dragging a focus window: times at the start and now.
+    let dragging = null;
+    if (opts.onBrush) {
+      canvas.classList.add("brushable");
+      canvas.addEventListener("pointerdown", (ev) => {
+        const t = timeAt(ev.clientX - canvas.getBoundingClientRect().left);
+        if (t === null) return;
+        dragging = { a: t, b: t, px: ev.clientX };
+        canvas.setPointerCapture(ev.pointerId);
+      });
+      canvas.addEventListener("pointermove", (ev) => {
+        if (!dragging) return;
+        dragging.b = timeAt(ev.clientX - canvas.getBoundingClientRect().left);
+        draw();
+      });
+      const end = (ev) => {
+        if (!dragging) return;
+        const d = dragging;
+        dragging = null;
+        if (ev.type === "pointercancel") return draw();
+        // A click: ten minutes around the point.
+        if (Math.abs(ev.clientX - d.px) < 4) opts.onBrush(d.a - 5 * 60e3, d.a + 5 * 60e3);
+        else opts.onBrush(Math.min(d.a, d.b), Math.max(d.a, d.b));
+      };
+      canvas.addEventListener("pointerup", end);
+      canvas.addEventListener("pointercancel", end);
     }
 
     // Y range from the highest p90 (the 18th of 20 quantiles), so a few
@@ -1532,7 +1985,7 @@
     const theme = window.matchMedia("(prefers-color-scheme: dark)");
     theme.addEventListener("change", draw);
     observers.push({ disconnect: () => theme.removeEventListener("change", draw) });
-    return { root, load, ownTop, setTop, setAgent, vantage: s.vantage };
+    return { root, load, draw, ownTop, setTop, setAgent, vantage: s.vantage };
   }
 
   function niceStep(max, ticks) {

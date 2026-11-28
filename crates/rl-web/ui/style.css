@@ -21,6 +21,8 @@
   --nic: #d7191c;
   --change: #0f8b8d;
   --alert: #d7191c;
+  --route: #c2185b;
+  --brush: rgba(43, 108, 212, 0.12);
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -45,6 +47,8 @@
     --nic: #f05555;
     --change: #3cc7c9;
     --alert: #f05555;
+    --route: #f06292;
+    --brush: rgba(110, 162, 255, 0.16);
     color-scheme: dark;
   }
 }
@@ -292,3 +296,27 @@ code.secret { font-size: 12px; overflow-wrap: anywhere; user-select: all; }
 .toggle { font-size: 13px; color: var(--muted); }
 .agent-note { font-size: 12px; }
 .agent-note[hidden] { display: none; }
+
+/* Path view (§21.9 P14). */
+.path-links { margin: 4px 0 8px; }
+canvas.brushable { cursor: crosshair; touch-action: pan-y; }
+.hops-panel { margin: 16px 0; }
+.hops-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.hops-head h2 { font-size: 15px; margin: 0; }
+.scroll { overflow-x: auto; }
+table.hops { border-collapse: collapse; min-width: 100%; font-size: 13px; margin-top: 6px; }
+.hops th, .hops td { padding: 4px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.hops thead th { font-weight: 600; color: var(--muted); font-size: 12px; }
+.hops td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hops tbody tr { cursor: pointer; }
+.hops tbody tr:hover { background: var(--panel); }
+.hops tbody tr.selected { background: var(--panel); box-shadow: inset 3px 0 0 var(--accent); }
+.hops tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.hops .responder { overflow-wrap: anywhere; }
+.hops .badge { margin-left: 6px; }
+.hint { font-size: 12px; margin: 6px 0 0; }
+.versions-list { list-style: none; padding: 0; }
+.versions-list li { padding: 6px 0; border-top: 1px solid var(--line); }
+.versions-list li:first-child { border-top: 0; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.as-change { color: var(--route); }
