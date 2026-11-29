@@ -468,8 +468,14 @@ if [h["ttl"] for h in hops] != [1, 2, 3, 4, 5]:
 want = [0, 0, 30, 0, 0]
 for h in hops[:5]:
     w = want[h["ttl"] - 1]
-    if abs(h["loss_pct"] - w) > 5:
-        fail.append(f"hop {h['ttl']}: loss {h['loss_pct']:.1f} %, want {w} % +- 5")
+    # The seed does not fix the draws here: five targets and the agent
+    # share pathsim's generator in whatever order their probes come. Allow
+    # four standard deviations of the binomial (at least 5 points): 30 %
+    # of ~280 probes is +- 2.7 points per deviation.
+    n = max(h["sent"], 1)
+    tol = max(5.0, 400 * ((w / 100) * (1 - w / 100) / n) ** 0.5)
+    if abs(h["loss_pct"] - w) > tol:
+        fail.append(f"hop {h['ttl']}: loss {h['loss_pct']:.1f} %, want {w} % +- {tol:.1f}")
     addrs = sorted(x["addr"] for x in h["responders"])
     t = h["ttl"]
     # Hop 2 is load-balanced; hops 3 and 4 switched routers.
