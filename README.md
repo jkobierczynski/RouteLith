@@ -7,10 +7,10 @@ shipped as one self-contained binary.
 
 **Status:** pre-alpha. M0 (ICMP, scheduler, store, SVG smoke graphs) and M1
 (TCP/DNS/HTTP, rollups, web UI, services), M2 (alerts, outputs, reports)
-and M3 (agents) are done; M3.5 (path monitoring) has started with
-`routelith trace --report`, an unprivileged hop-by-hop trace,
-continuous traces from the server and from agents, a path view, and
-traces on alert with pinned captures (below). `routelith
+and M3 (agents) are done; so is M3.5 (path monitoring):
+`routelith trace`, an unprivileged hop-by-hop trace with a live table,
+continuous traces from the server and from agents, a path view, traces
+on alert with pinned captures and shared-hop correlation (below). `routelith
 check icmp`, `check tcp`, `check dns` and
 `check http` work on Linux and Windows, and `routelith server` measures all
 four kinds of target. The server also answers HTTP on `127.0.0.1:8080`
@@ -229,6 +229,20 @@ destination over the last 20 sweeps, 0 for none) per trace;
 `prometheus_hops = true` in `[server]` adds each hop's
 `routelith_path_hop_loss_ratio` and `routelith_path_hop_rtt_seconds` with a
 `ttl` label.
+
+`routelith trace <host>` traces from this machine with no server or
+configuration (and no root or Administrator). In a terminal it shows a
+live table, as mtr does: loss, sent, received and last, min, average,
+median, max and standard deviation of the RTT per hop, every responder of
+a load-balanced hop with its share, and names (reverse DNS) next to the
+addresses. Keys: `p` pauses (and resumes), `r` resets the numbers, `n`
+switches between names and addresses only, `q` quits and prints the
+table. `--report` (or output that is not a terminal) prints the table
+after `-c` sweeps (10 by default), `--json` as JSON; their layout is
+stable for scripts. `-i` sets the interval (1 s), `-m` the highest TTL
+(30), `-W` the timeout (2 s), `-4` / `-6` the family. The exit status is 0
+when the destination answered, 1 when not, 2 when probes could not leave
+this host.
 
 `trace = "on_alert"` traces a target only while one of its alerts is
 raised: the trace starts within one `trace_interval` of the round that

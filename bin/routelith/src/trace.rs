@@ -2,10 +2,13 @@
 //! (architecture doc §8.2, §21.9 P15). No server or configuration needed,
 //! and no root or Administrator.
 //!
-//! For now this prints a report after `--count` sweeps (as `mtr --report`);
-//! the live view arrives with the trace TUI.
+//! In a terminal it shows a live table (as `mtr`): p pauses, r resets the
+//! statistics, n switches between names and addresses, q quits. With
+//! `--report` (or when the output is not a terminal) it prints the table
+//! after `--count` sweeps; `--json` prints it as JSON.
 
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,13 +28,13 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct TraceArgs {
     /// Host name or IP address to trace.
     host: String,
-    /// Print a report after the sweeps and exit (the only mode until the
-    /// live view arrives).
+    /// Print a report after the sweeps and exit, instead of the live table.
     #[arg(long)]
     report: bool,
-    /// Sweeps to run.
-    #[arg(short = 'c', long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
-    count: u32,
+    /// Sweeps to run: 10 for a report; the live table runs until q unless
+    /// this is given.
+    #[arg(short = 'c', long, value_parser = clap::value_parser!(u32).range(1..))]
+    count: Option<u32>,
     /// Time between sweeps; each sweep's probes are spread over it.
     #[arg(short, long, default_value = "1s", value_parser = parse_duration)]
     interval: Duration,
@@ -88,9 +91,13 @@ pub(crate) async fn run(args: TraceArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !args.report && !args.json {
-        eprintln!("routelith trace: the live view is not available yet; showing a report");
+    let live = !args.report && !args.json;
+    if live && !(std::io::stdout().is_terminal() && std::io::stdin().is_terminal()) {
+        eprintln!("routelith trace: not a terminal; showing a report");
+    } else if live {
+        return live::run(&args, tracer, dest).await;
     }
+    let count = args.count.unwrap_or(10);
     let plan = SweepPlan {
         interval: args.interval,
         max_ttl: args.max_ttl,
@@ -106,9 +113,9 @@ pub(crate) async fn run(args: TraceArgs) -> ExitCode {
     let mut done = 0u32;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
-    while done < args.count {
+    while done < count {
         tokio::select! {
-            _ = tick.tick(), if started < args.count => {
+            _ = tick.tick(), if started < count => {
                 started += 1;
                 let (tracer, tx, n) = (Arc::clone(&tracer), tx.clone(), session.next_count());
                 tokio::spawn(async move {
@@ -161,8 +168,12 @@ pub(crate) async fn run(args: TraceArgs) -> ExitCode {
             )
         );
     }
-    // As `check`: 0 reached, 1 not reached, 2 when probes failed to leave
-    // this host and nothing reached the destination.
+    exit_code(reached, send_failed)
+}
+
+/// As `check`: 0 reached, 1 not reached, 2 when probes failed to leave
+/// this host and nothing reached the destination.
+fn exit_code(reached: bool, send_failed: bool) -> ExitCode {
     if reached {
         ExitCode::SUCCESS
     } else if send_failed {
@@ -235,6 +246,8 @@ fn render(
     }
     out
 }
+
+mod live;
 
 #[cfg(test)]
 mod tests {
