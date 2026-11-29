@@ -15,7 +15,8 @@
 //!   [`Limits::step_ratio`] over the last trusted hop is a step when every
 //!   later answering hop keeps at least half of it: `congestion` when the
 //!   hop's spread (p90 − p10) rises by [`Limits::spread_us`] and half the
-//!   step too, else `distance`. A rise that does not persist is the router
+//!   step too, and the destination keeps half that rise, else `distance`.
+//!   Hops that only drop replies to themselves still count here. A rise that does not persist is the router
 //!   answering slowly itself: `rate_limited`.
 //!
 //! The first bad hop is the first `origin`, else the first `congestion`.
@@ -37,7 +38,8 @@ pub struct Limits {
     pub step_us: u64,
     /// Smallest median rise as a share of the median before it.
     pub step_ratio: f64,
-    /// Smallest spread rise that makes a step congestion, microseconds.
+    /// Smallest spread rise that makes a step congestion, microseconds
+    /// (an access link's few ms of jitter is no congestion).
     pub spread_us: u64,
     /// Fewest probes at the last hop for any diagnosis.
     pub min_probes: u64,
@@ -49,7 +51,7 @@ impl Default for Limits {
             loss_pct: 2.0,
             step_us: 5_000,
             step_ratio: 0.25,
-            spread_us: 2_000,
+            spread_us: 10_000,
             min_probes: 10,
         }
     }
@@ -297,14 +299,14 @@ pub fn diagnose(rows: &[HopInput], limits: &Limits) -> Option<Diagnosis> {
         }
     }
 
-    // Latency steps, over hops whose own replies are trusted.
+    // Latency steps. A hop that drops replies to itself still times the
+    // ones it sends, so it counts here too; only a hop whose own replies
+    // are slow (found below) is left out of the baseline.
     let mut base_us = 0_u64;
     let mut base_spread = 0_u64;
     let mut base_ttl = 0_u8;
+    let dest_spread = answering.last().map_or(0, |&i| rows[i].spread_us());
     for (k, &i) in answering.iter().enumerate() {
-        if labels[i].0 == Label::RateLimited {
-            continue;
-        }
         let h = &rows[i];
         let Some(med) = h.median_us else { continue };
         let rise = med.saturating_sub(base_us);
@@ -316,6 +318,7 @@ pub fn diagnose(rows: &[HopInput], limits: &Limits) -> Option<Diagnosis> {
             .map(|&j| &rows[j])
             .filter(|l| l.median_us.is_some())
             .collect();
+        let spread = h.spread_us();
         if rise >= need {
             let floor = base_us + rise / 2;
             let persists = later.iter().all(|l| l.median_us.unwrap_or(0) >= floor);
@@ -325,9 +328,11 @@ pub fn diagnose(rows: &[HopInput], limits: &Limits) -> Option<Diagnosis> {
                 format!("hop {base_ttl}")
             };
             if persists {
-                let spread = h.spread_us();
+                // Variable when the spread rises here and the destination
+                // keeps at least half of that rise.
                 let spread_rise = spread.saturating_sub(base_spread);
-                let congested = spread_rise >= limits.spread_us.max(rise / 2);
+                let congested = spread_rise >= limits.spread_us.max(rise / 2)
+                    && dest_spread >= base_spread + spread_rise / 2;
                 let (label, kind) = if congested {
                     (Label::Congestion, "variable")
                 } else {
@@ -349,28 +354,29 @@ pub fn diagnose(rows: &[HopInput], limits: &Limits) -> Option<Diagnosis> {
                         let _ = write!(r, "; {why}");
                     }
                 }
-                base_spread = spread;
-            } else if labels[i].0 == Label::Ok {
+            } else {
                 let back = later
                     .iter()
                     .filter_map(|l| l.median_us)
                     .min()
                     .unwrap_or(base_us);
-                labels[i] = (
-                    Label::RateLimited,
-                    format!(
-                        "median +{} over {from}, but {} only {} → the router answers slowly itself",
-                        ms(rise),
-                        span(&later),
-                        ms(back)
-                    ),
+                let why = format!(
+                    "median +{} over {from}, but {} only {} → the router answers slowly itself",
+                    ms(rise),
+                    span(&later),
+                    ms(back)
                 );
+                match labels[i].0 {
+                    Label::Ok => labels[i] = (Label::RateLimited, why),
+                    _ => {
+                        let r = &mut labels[i].1;
+                        let _ = write!(r, "; {why}");
+                    }
+                }
                 continue;
             }
         }
-        if rise < need {
-            base_spread = h.spread_us();
-        }
+        base_spread = spread;
         base_us = med;
         base_ttl = h.ttl;
     }
@@ -444,25 +450,48 @@ fn summary(
             " The destination did not answer; the last answer came from hop {last}."
         );
     }
-    let limited: Vec<String> = hops
+    let limited: Vec<u8> = hops
         .iter()
         .filter(|h| h.label == Label::RateLimited)
-        .map(|h| format!("hop {}", h.ttl))
+        .map(|h| h.ttl)
         .collect();
     match limited.as_slice() {
         [] => {}
         [one] => {
-            let _ = write!(s, " {one} is rate-limited (not a forwarding problem).");
+            let _ = write!(s, " Hop {one} is rate-limited (not a forwarding problem).");
         }
         many => {
             let _ = write!(
                 s,
-                " {} are rate-limited (not a forwarding problem).",
-                many.join(", ")
+                " Hops {} are rate-limited (not a forwarding problem).",
+                ttl_list(many)
             );
         }
     }
     s
+}
+
+/// "1–4 and 6" for TTLs 1, 2, 3, 4, 6 (sorted).
+fn ttl_list(ttls: &[u8]) -> String {
+    let mut runs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < ttls.len() {
+        let mut j = i;
+        while j + 1 < ttls.len() && ttls[j + 1] == ttls[j] + 1 {
+            j += 1;
+        }
+        runs.push(match j - i {
+            0 => ttls[i].to_string(),
+            1 => format!("{}, {}", ttls[i], ttls[j]),
+            _ => format!("{}–{}", ttls[i], ttls[j]),
+        });
+        i = j + 1;
+    }
+    match runs.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 #[cfg(test)]
@@ -536,7 +565,7 @@ mod tests {
         assert_eq!(d.first_bad_hop, None);
         assert!(
             d.summary
-                .ends_with("hop 5 is rate-limited (not a forwarding problem).")
+                .ends_with("Hop 5 is rate-limited (not a forwarding problem).")
         );
     }
 
@@ -664,6 +693,66 @@ mod tests {
         );
         assert_eq!(d.hops[2].label, Label::Ok);
         assert_eq!(d.first_bad_hop, None);
+    }
+
+    /// Jurgen's Windows trace to 1.1.1.1 (2026-11-29): home and ISP routers
+    /// drop replies to themselves, the cable access adds 14 ms with a few
+    /// ms of jitter, and a Cloudflare router answers with more spread than
+    /// the destination shows. Nothing is wrong.
+    #[test]
+    fn a_home_line_with_rate_limited_routers_has_no_bad_hop() {
+        let h = |ttl, recv: u64, med: f64, spread: f64| {
+            let mut x = hop(ttl, 0, med, spread);
+            x.sent = 60;
+            x.received = recv;
+            x
+        };
+        let rows = [
+            h(1, 35, 2.54, 1.5),
+            h(2, 35, 3.89, 1.2),
+            h(3, 35, 17.51, 9.0),
+            h(4, 42, 19.21, 7.0),
+            HopInput {
+                ttl: 5,
+                sent: 60,
+                ..HopInput::default()
+            },
+            h(6, 34, 23.35, 25.0),
+            h(7, 60, 22.98, 17.6),
+            dest(h(8, 60, 18.85, 6.0)),
+        ];
+        let d = run(&rows);
+        assert_eq!(
+            labels(&d),
+            vec![
+                Label::RateLimited,
+                Label::RateLimited,
+                Label::RateLimited,
+                Label::RateLimited,
+                Label::Silent,
+                Label::RateLimited,
+                Label::Ok,
+                Label::Ok
+            ]
+        );
+        assert_eq!(d.first_bad_hop, None);
+        assert!(
+            d.hops[2].reason.contains("median +13.6 ms over hop 2"),
+            "{}",
+            d.hops[2].reason
+        );
+        assert_eq!(
+            d.summary,
+            "No problem found: loss 0 % and median 18.9 ms at the destination. \
+             Hops 1–4 and 6 are rate-limited (not a forwarding problem)."
+        );
+    }
+
+    #[test]
+    fn rate_limited_hop_lists_read_as_ranges() {
+        assert_eq!(ttl_list(&[1, 2, 3, 4, 6]), "1–4 and 6");
+        assert_eq!(ttl_list(&[2, 3]), "2, 3");
+        assert_eq!(ttl_list(&[1, 5, 9]), "1, 5 and 9");
     }
 
     #[test]
