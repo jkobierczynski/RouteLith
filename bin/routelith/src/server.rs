@@ -404,6 +404,11 @@ pub(crate) async fn serve(
             return ExitCode::from(2);
         }
     };
+    rl_sched::set_trace_max_pps(
+        cfg.server
+            .trace_max_pps
+            .unwrap_or_else(rl_sched::default_trace_max_pps),
+    );
     let mut alerting = alerting;
     let board = alerting.board.clone();
     // On-alert traces and pinned captures (§21.9 P11, P12).

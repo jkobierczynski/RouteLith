@@ -65,7 +65,9 @@ chown 65534:65534 "$OUT/data" "$OUT/agent"
 as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all "$@"; }
 as_nobody "$BIN" ctl verify --no-resolve "$OUT/server.toml"
 TOKEN=$(as_nobody "$BIN" ctl agent add edge -c "$OUT/server.toml" | grep -o 'rlt1-[^ ]*')
-printf 'server = "127.0.0.1:%d"\ndata_dir = "%s/agent"\n' "$AGENT_PORT" "$OUT" > "$OUT/agent.toml"
+# 50 traces of 6 TTLs at 2.5 s want 120 probes/s, above Linux's default
+# trace_max_pps of 100; this test measures the full rate.
+printf 'server = "127.0.0.1:%d"\ndata_dir = "%s/agent"\ntrace_max_pps = 400\n' "$AGENT_PORT" "$OUT" > "$OUT/agent.toml"
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
     "$BIN" server -c "$OUT/server.toml" --stats-interval 0 2> "$OUT/server.log" &
 SERVER=$!

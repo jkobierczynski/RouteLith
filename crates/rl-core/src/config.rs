@@ -68,6 +68,7 @@ const MAX_TRACE_HOLD: Duration = Duration::from_secs(86_400);
 pub const TRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_TRACE_TARGETS: u32 = 50;
 const MAX_MAX_TRACE_TARGETS: i64 = 1_000;
+const MAX_TRACE_MAX_PPS: i64 = 100_000;
 const DEFAULT_TRACE_RAW_DAYS: u32 = 7;
 const MAX_TRACE_RAW_DAYS: i64 = 30;
 /// The vantage of a configuration that names none.
@@ -157,6 +158,9 @@ pub struct ServerConfig {
     pub max_trace_targets: u32,
     /// Days of raw sweeps kept (§21.9 P7).
     pub trace_raw_days: u32,
+    /// Cap on trace probes per second for this process (§21.9 P11);
+    /// `None` for the platform's default (25 on Windows, 100 elsewhere).
+    pub trace_max_pps: Option<u32>,
     /// An iptoasn.com `ip2asn-combined.tsv` file (optionally `.gz`) that
     /// gives trace hops their AS number and owner (§21.9 P9); `None`
     /// unless set.
@@ -794,6 +798,7 @@ struct RawServer {
     tls_key: Option<Spanned<String>>,
     max_trace_targets: Option<Spanned<i64>>,
     trace_raw_days: Option<Spanned<i64>>,
+    trace_max_pps: Option<Spanned<i64>>,
     asn_db: Option<Spanned<String>>,
     prometheus_hops: Option<Spanned<bool>>,
 }
@@ -2596,6 +2601,10 @@ impl Validator<'_> {
             MAX_MAX_TRACE_TARGETS,
             DEFAULT_MAX_TRACE_TARGETS,
         );
+        let trace_max_pps = raw
+            .trace_max_pps
+            .is_some()
+            .then(|| count(&raw.trace_max_pps, "trace_max_pps", MAX_TRACE_MAX_PPS, 1));
         let trace_raw_days = count(
             &raw.trace_raw_days,
             "trace_raw_days",
@@ -2613,6 +2622,7 @@ impl Validator<'_> {
             listen_agents,
             max_trace_targets,
             trace_raw_days,
+            trace_max_pps,
             asn_db,
             prometheus_hops,
         })
@@ -5652,6 +5662,14 @@ alerts = ["route", "asp"]
         );
         let e = errors("[server]\ndata_dir = \"/x\"\nmax_trace_targets = 0\n");
         assert!(e[0].contains("max_trace_targets must be a whole number from 1 to 1000"));
+        let e = errors("[server]\ndata_dir = \"/x\"\ntrace_max_pps = 0\n");
+        assert!(e[0].contains("trace_max_pps must be a whole number from 1 to 100000"));
+        let c = parse("[server]\ndata_dir = \"/x\"\ntrace_max_pps = 40\n")
+            .config
+            .unwrap();
+        assert_eq!(c.server.trace_max_pps, Some(40));
+        let c = parse("[server]\ndata_dir = \"/x\"\n").config.unwrap();
+        assert_eq!(c.server.trace_max_pps, None);
         let e = errors("[server]\ndata_dir = \"/x\"\nasn_db = \" \"\n");
         assert!(e[0].contains("asn_db must be a file path"), "{e:?}");
     }

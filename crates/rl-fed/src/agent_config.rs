@@ -5,6 +5,7 @@
 //! server   = "monitor.example.be:4443"
 //! data_dir = "/var/lib/routelith-agent"
 //! max_pps  = 1000   # optional
+//! trace_max_pps = 25 # optional; 25 on Windows, 100 elsewhere
 //! spool_max_mb   = 512   # optional bounds on the spool (§21.7 G8)
 //! spool_max_days = 30
 //! ```
@@ -23,6 +24,9 @@ pub struct AgentConfig {
     pub data_dir: PathBuf,
     /// Packets-per-second ceiling for everything this agent measures.
     pub max_pps: u32,
+    /// Cap on trace probes per second (§21.9 P11); `None` for the
+    /// platform's default.
+    pub trace_max_pps: Option<u32>,
     /// Bounds on the spool of rounds not yet stored by the server.
     pub spool: crate::spool::Limits,
     /// What this agent agrees to measure (§21.7 G6); empty allows all.
@@ -38,6 +42,7 @@ struct Raw {
     server: String,
     data_dir: String,
     max_pps: Option<i64>,
+    trace_max_pps: Option<i64>,
     spool_max_mb: Option<i64>,
     spool_max_days: Option<i64>,
     #[serde(default)]
@@ -55,6 +60,19 @@ impl AgentConfig {
             Some(n) => u32::try_from(n).ok().filter(|n| *n >= 1).ok_or_else(|| {
                 FedError::Invalid("max_pps must be a whole number of 1 or more".into())
             })?,
+        };
+        let trace_max_pps = match raw.trace_max_pps {
+            None => None,
+            Some(n) => Some(
+                u32::try_from(n)
+                    .ok()
+                    .filter(|n| (1..=100_000).contains(n))
+                    .ok_or_else(|| {
+                        FedError::Invalid(
+                            "trace_max_pps must be a whole number from 1 to 100000".into(),
+                        )
+                    })?,
+            ),
         };
         let mut spool = crate::spool::Limits::default();
         if let Some(mb) = raw.spool_max_mb {
@@ -74,6 +92,7 @@ impl AgentConfig {
             server: ServerAddr::parse(&raw.server)?,
             data_dir: PathBuf::from(raw.data_dir),
             max_pps,
+            trace_max_pps,
             spool,
             allow: crate::allow::AllowList::parse(&raw.allow)?,
         })
@@ -120,6 +139,13 @@ mod tests {
         assert!(AgentConfig::parse("server = \"x\"\ndata_dir = \"d\"\nmax_pps = 0\n").is_err());
         let c = AgentConfig::parse("server = \"x\"\ndata_dir = \"d\"\nmax_pps = 50\n").unwrap();
         assert_eq!(c.max_pps, 50);
+        assert_eq!(c.trace_max_pps, None);
+        let c =
+            AgentConfig::parse("server = \"x\"\ndata_dir = \"d\"\ntrace_max_pps = 40\n").unwrap();
+        assert_eq!(c.trace_max_pps, Some(40));
+        assert!(
+            AgentConfig::parse("server = \"x\"\ndata_dir = \"d\"\ntrace_max_pps = 0\n").is_err()
+        );
         assert!(
             AgentConfig::parse("server = \"x\"\ndata_dir = \"d\"\nspool_max_mb = 0\n").is_err()
         );
