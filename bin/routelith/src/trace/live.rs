@@ -13,10 +13,13 @@ use crossterm::{cursor, queue, terminal};
 use rl_path::enrich::Rdns;
 use rl_path::{HopStats, Session, SweepPlan, TraceStats, Tracer};
 
-use super::{TraceArgs, exit_code, ms, msf, render};
+use super::{TraceArgs, diag_label, diagnosis_of, exit_code, ms, msf, render};
 
-/// The columns after the host: loss, sent, received and six times.
-const NUMBERS: usize = 1 + 6 + 1 + 5 + 1 + 5 + 6 * 9;
+/// The columns after the host: loss, sent, received, six times and the
+/// diagnosis label.
+const NUMBERS: usize = 1 + 6 + 1 + 5 + 1 + 5 + 6 * 9 + 2 + DIAG;
+/// The longest label, "rate-limited".
+const DIAG: usize = 12;
 /// The hop number and the gap before the host.
 const LEAD: usize = 5;
 const MIN_HOST: usize = 15;
@@ -71,6 +74,7 @@ pub(super) fn frame(
         (true, Some(n)) => format!("{n} ({addr})"),
         _ => addr.to_string(),
     };
+    let diagnosis = diagnosis_of(v.hops);
     let mut lines = vec![
         format!(
             "routelith trace to {} ({}){}",
@@ -89,9 +93,11 @@ pub(super) fn frame(
             if v.paused { "resume" } else { "pause" },
             if v.names { "addresses" } else { "names" }
         ),
-        String::new(),
+        diagnosis
+            .as_ref()
+            .map_or_else(String::new, |d| format!("Diagnosis: {}", d.summary)),
         format!(
-            "{:>3}  {:<host_w$} {:>6} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "{:>3}  {:<host_w$} {:>6} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}  Diag",
             "Hop", "Host", "Loss%", "Sent", "Recv", "Last", "Min", "Avg", "Median", "Max", "StDev"
         ),
     ];
@@ -101,7 +107,7 @@ pub(super) fn frame(
             .first()
             .map_or_else(|| "???".to_string(), |r| label(r.addr));
         lines.push(format!(
-            "{:>3}  {:<host_w$} {:>6.1} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "{:>3}  {:<host_w$} {:>6.1} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}  {}",
             h.ttl,
             fit(&host, host_w),
             h.loss_pct(),
@@ -113,6 +119,7 @@ pub(super) fn frame(
             ms(h.median_us),
             ms(h.max_us),
             msf(h.stddev_us),
+            diag_label(diagnosis.as_ref(), h.ttl),
         ));
         if h.responders.len() > 1 {
             for r in &h.responders {
@@ -379,7 +386,7 @@ mod tests {
     #[test]
     fn the_frame_shows_names_ecmp_and_the_keys() {
         let h = hops();
-        let f = frame(&view(&h, true, false), &named, 100, 50);
+        let f = frame(&view(&h, true, false), &named, 114, 50);
         assert_eq!(
             f,
             vec![
@@ -387,15 +394,15 @@ mod tests {
                 "4 sweeps every 1s, timing: kernel timestamps (ping socket)",
                 "Keys: p pause  r reset  n addresses  q quit",
                 "",
-                "Hop  Host                    Loss%  Sent  Recv     Last      Min      Avg   Median      Max    StDev",
-                "  1  gw.example (192.0.2.1)    0.0     4     4     1.10     1.00     1.20     1.15     1.50     0.10",
-                "  2  192.0.2.2                 0.0     4     4        -        -        -        -        -        -",
+                "Hop  Host                    Loss%  Sent  Recv     Last      Min      Avg   Median      Max    StDev  Diag",
+                "  1  gw.example (192.0.2.1)    0.0     4     4     1.10     1.00     1.20     1.15     1.50     0.10  -",
+                "  2  192.0.2.2                 0.0     4     4        -        -        -        -        -        -  -",
                 "       192.0.2.2             75.0% of replies",
                 "       192.0.2.102           25.0% of replies",
             ]
         );
         // Addresses only, paused.
-        let f = frame(&view(&h, false, true), &named, 100, 50);
+        let f = frame(&view(&h, false, true), &named, 114, 50);
         assert_eq!(f[0], "routelith trace to example (192.0.2.2)  [paused]");
         assert_eq!(f[2], "Keys: p resume  r reset  n names  q quit");
         assert!(f[5].starts_with("  1  192.0.2.1 "), "{}", f[5]);

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
+use rl_path::diagnose::{Diagnosis, HopInput, Limits, diagnose};
 use rl_path::{HopStats, Session, SweepPlan, TraceStats};
 use serde::Serialize;
 
@@ -64,6 +65,14 @@ struct JsonReport<'a> {
     timing: &'static str,
     reached: bool,
     hops: Vec<HopStats>,
+    /// Automatic hop diagnosis (§21.11 H2); null with too few sweeps.
+    diagnosis: Option<Diagnosis>,
+}
+
+/// The hop diagnosis of a trace's table (§21.11 H2).
+pub(crate) fn diagnosis_of(hops: &[HopStats]) -> Option<Diagnosis> {
+    let rows: Vec<HopInput> = hops.iter().map(HopInput::from).collect();
+    diagnose(&rows, &Limits::default())
 }
 
 pub(crate) async fn run(args: TraceArgs) -> ExitCode {
@@ -146,6 +155,7 @@ pub(crate) async fn run(args: TraceArgs) -> ExitCode {
             interval_ms: args.interval.as_millis(),
             timing: timing.describe(),
             reached,
+            diagnosis: diagnosis_of(&hops),
             hops,
         };
         match serde_json::to_string_pretty(&report) {
@@ -208,9 +218,10 @@ fn render(
     );
     let _ = writeln!(
         out,
-        "{:>3}  {:<39} {:>6} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "{:>3}  {:<39} {:>6} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}  Diag",
         "Hop", "Host", "Loss%", "Sent", "Recv", "Last", "Min", "Avg", "Median", "Max", "StDev"
     );
+    let diagnosis = diagnosis_of(hops);
     for h in hops {
         let host = match h.responders.first() {
             Some(r) => r.addr.to_string(),
@@ -218,7 +229,7 @@ fn render(
         };
         let _ = writeln!(
             out,
-            "{:>3}  {:<39} {:>6.1} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "{:>3}  {:<39} {:>6.1} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}  {}",
             h.ttl,
             host,
             h.loss_pct(),
@@ -230,6 +241,7 @@ fn render(
             ms(h.median_us),
             ms(h.max_us),
             msf(h.stddev_us),
+            diag_label(diagnosis.as_ref(), h.ttl),
         );
         // Further responders at this TTL (ECMP), with their share.
         if h.responders.len() > 1 {
@@ -244,7 +256,15 @@ fn render(
             }
         }
     }
+    if let Some(d) = &diagnosis {
+        let _ = writeln!(out, "Diagnosis: {}", d.summary);
+    }
     out
+}
+
+/// A hop's diagnosis label, `-` without a diagnosis.
+pub(crate) fn diag_label(d: Option<&Diagnosis>, ttl: u8) -> &'static str {
+    d.and_then(|d| d.label(ttl)).map_or("-", |l| l.as_str())
 }
 
 mod live;
@@ -316,12 +336,13 @@ mod tests {
         );
         let expected = "\
 routelith trace to example (198.51.100.10), 10 sweeps every 1s, timing: kernel timestamps (ping socket)
-Hop  Host                                     Loss%  Sent  Recv     Last      Min      Avg   Median      Max    StDev
-  1  192.0.2.1                                  0.0    10    10     1.10     1.00     1.20     1.15     1.50     0.10
-  2  ???                                      100.0    10     0        -        -        -        -        -        -
-  3  192.0.2.7                                 20.0    10     8     3.00     3.00     3.00     3.00     3.00     0.00
+Hop  Host                                     Loss%  Sent  Recv     Last      Min      Avg   Median      Max    StDev  Diag
+  1  192.0.2.1                                  0.0    10    10     1.10     1.00     1.20     1.15     1.50     0.10  ok
+  2  ???                                      100.0    10     0        -        -        -        -        -        -  silent
+  3  192.0.2.7                                 20.0    10     8     3.00     3.00     3.00     3.00     3.00     0.00  origin
        192.0.2.7                              75.0% of replies
        192.0.2.8                              25.0% of replies
+Diagnosis: First bad hop: the destination (loss): loss 20 % from hop 3 (the destination itself).
 ";
         assert_eq!(out, expected);
     }

@@ -473,6 +473,8 @@ mod tests {
             min_us: None,
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             median_us: Some((median_ms * 1000.0) as u64),
+            p10_us: None,
+            p90_us: None,
             avg_us: None,
             max_us: None,
             last_us: None,

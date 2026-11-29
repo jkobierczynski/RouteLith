@@ -14,6 +14,10 @@ FORWARD_LOSS to those of them (default all). DEST_LOSS = "<n>:<share>"
 drops that share of destination <n>'s own echo replies only, as a lossy
 last mile would.
 
+STEP_HOP (0 = none) adds STEP_MS of delay from that hop on, as a long
+link does; JITTER_MS adds a random 0..JITTER_MS more there, as a congested
+one does (for the hop diagnosis, §21.11 H2).
+
 ECMP_HOP (0 = none) answers from one of two routers at random, router t
 or router 100 + t, as a load-balanced hop does. SIGUSR1 switches the route:
 from then on routers SWITCH_FROM and up are router 50 + t instead.
@@ -44,6 +48,9 @@ LOSS = float(os.environ.get("LOSS", "0.3"))
 FORWARD_LOSS = float(os.environ.get("FORWARD_LOSS", "0"))
 HOP_DELAY = float(os.environ.get("HOP_DELAY_MS", "1")) / 1000.0
 ECMP_HOP = int(os.environ.get("ECMP_HOP", "0"))
+STEP_HOP = int(os.environ.get("STEP_HOP", "0"))
+STEP = float(os.environ.get("STEP_MS", "0")) / 1000.0
+JITTER = float(os.environ.get("JITTER_MS", "0")) / 1000.0
 SWITCH_FROM = int(os.environ.get("SWITCH_FROM", "3"))
 switched = False
 random.seed(int(os.environ.get("SEED", "1")))
@@ -138,6 +145,14 @@ class Sender(threading.Thread):
             os.write(self.fd, pkt)
 
 
+def delay(t):
+    """How long an answer from hop t takes."""
+    d = t * HOP_DELAY
+    if STEP_HOP and t >= STEP_HOP:
+        d += STEP + random.random() * JITTER
+    return d
+
+
 def answer(ttl, now, reply, exceeded, dst=DEST4):
     """Schedule the answer to a probe for `dst` that left with `ttl`."""
     passes_lossy = ttl > LOSSY
@@ -147,10 +162,10 @@ def answer(ttl, now, reply, exceeded, dst=DEST4):
     if ttl < HOPS:
         if ttl == LOSSY and random.random() < LOSS:
             return None
-        return now + ttl * HOP_DELAY, exceeded(ttl)
+        return now + delay(ttl), exceeded(ttl)
     if random.random() < DEST_LOSS.get(dst, 0):
         return None
-    return now + HOPS * HOP_DELAY, reply()
+    return now + delay(HOPS), reply()
 
 
 def switch(*_):

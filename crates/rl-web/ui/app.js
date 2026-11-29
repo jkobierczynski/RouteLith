@@ -1528,7 +1528,18 @@
               },
             })
       );
-      const cols = ["Hop", "Responders", "AS", "Loss", "Sent", "Min", "Median", "Avg", "Max", "Last", "Jitter"];
+      const cols = ["Hop", "Responders", "AS", "Loss", "Sent", "Min", "Median", "Avg", "Max", "Last", "Jitter", "Diagnosis"];
+      const diag = report.diagnosis || null;
+      const verdict = (ttl) => (diag ? diag.hops.find((x) => x.ttl === ttl) : null);
+      // The diagnosis banner (§8.5): a hint with its reasoning, above the numbers.
+      const banner = diag
+        ? el(
+            "div",
+            { class: "diagnosis " + (diag.first_bad_hop ? "bad" : "good"), role: "status", "data-first-bad": diag.first_bad_hop || 0 },
+            el("strong", { text: "Diagnosis: " }),
+            el("span", { text: diag.summary })
+          )
+        : null;
       const tbody = el("tbody");
       for (const h of report.hops) {
         const shown = state.hops.includes(h.ttl);
@@ -1557,11 +1568,17 @@
             el("td", {}, ...asnLines(h)),
             lossCell,
             el("td", { class: "num", text: String(h.sent) }),
-            ...[h.min_us, h.median_us, h.avg_us, h.max_us, h.last_us, h.jitter_us].map((v) => el("td", { class: "num", text: fmtMs(v) }))
+            ...[h.min_us, h.median_us, h.avg_us, h.max_us, h.last_us, h.jitter_us].map((v) => el("td", { class: "num", text: fmtMs(v) })),
+            (() => {
+              const v = verdict(h.ttl);
+              if (!v) return el("td", { text: "–" });
+              return el("td", { class: "verdict " + v.label, title: v.reason || null, "data-label": v.label }, v.label.replace("_", "-"));
+            })()
           )
         );
       }
       tableBox.replaceChildren(
+        ...(banner ? [banner] : []),
         head,
         report.hops.length
           ? el(
@@ -1570,7 +1587,7 @@
               el("table", { class: "hops" }, el("thead", {}, el("tr", {}, ...cols.map((c) => el("th", { scope: "col", text: c })))), tbody)
             )
           : el("p", { class: "muted", text: "Nothing was measured in this window." }),
-        el("p", { class: "muted hint", text: "◎ the destination. Click a hop to add its timeline under the table; drag across a graph to choose the window of this table." })
+        el("p", { class: "muted hint", text: "◎ the destination. The diagnosis is a hint from the numbers: hover a label for its reasoning. Click a hop to add its timeline under the table; drag across a graph to choose the window of this table." })
       );
     }
 

@@ -3,7 +3,7 @@
 // path versions stored for it beforehand. In Chromium the target view
 // links to the path view, which shows the hop table, the destination's
 // timeline with the route change marked, the versions with what changed,
-// a hop's own timeline on click, and a focus window dragged on the graph
+// the diagnosis banner and labels, a hop's own timeline on click, and a focus window dragged on the graph
 // that ends up in the address and can be undone; with no script errors or
 // CSP violations.
 //
@@ -118,7 +118,7 @@ try {
   );
   startServer();
   await waitFor(async () => (await fetch(base + "/healthz")).ok, "the server again");
-  await waitFor(async () => (await json("/api/v1/paths/loop")).hops.some((h) => h.sent >= 5), "sweeps of 127.0.0.1", 30000);
+  await waitFor(async () => (await json("/api/v1/paths/loop")).hops.some((h) => h.sent >= 10), "sweeps of 127.0.0.1", 30000);
   // A round of the hop series, for the timelines.
   await waitFor(async () => {
     const hop = (await json("/api/v1/paths")).paths[0].hop_series[0];
@@ -149,6 +149,11 @@ try {
   check(/127\.0\.0\.1/.test(who) && /loopback/.test(who), "its responder is 127.0.0.1, marked loopback (" + who + ")");
   check(loss.trim() === "0 %" && Number(sent) >= 5, "no loss over the sweeps (" + loss + ", " + sent + " sent)");
   check(/the last 10 minutes/.test(await page.textContent(".hops-head span")), "the table covers the last ten minutes");
+  // The diagnosis (§21.11 H2): nothing wrong with loopback.
+  check(rows[0][11] === "ok", "hop 1 is labelled ok (" + rows[0][11] + ")");
+  const banner = await page.textContent(".diagnosis");
+  check(/^Diagnosis: No problem found: loss 0 % and median .* at the destination\.$/.test(banner), "the banner finds no problem (" + banner + ")");
+  check((await page.getAttribute(".diagnosis", "data-first-bad")) === "0", "and names no bad hop");
 
   // The destination's timeline, with the change to version 2 marked.
   const dest = ".graph.dest canvas";

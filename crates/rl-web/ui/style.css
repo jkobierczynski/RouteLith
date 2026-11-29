@@ -325,3 +325,11 @@ table.hops { border-collapse: collapse; min-width: 100%; font-size: 13px; margin
 .trace-run button { margin-left: 4px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .as-change { color: var(--route); }
+
+/* Hop diagnosis (§8.5): the banner over the hop table and each hop's label. */
+.diagnosis { border-left: 4px solid var(--loss-0); background: var(--panel); padding: 0.5rem 0.75rem; margin: 0 0 0.75rem; }
+.diagnosis.bad { border-left-color: var(--alert); }
+td.verdict { white-space: nowrap; color: var(--muted); }
+td.verdict.origin, td.verdict.congestion { color: var(--alert); font-weight: 600; }
+td.verdict.downstream { color: var(--loss-20); }
+td.verdict.rate_limited { color: var(--loss-5); }

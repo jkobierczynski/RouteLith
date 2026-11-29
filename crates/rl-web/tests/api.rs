@@ -154,6 +154,14 @@ fn path_board(dir: &std::path::Path, raw: u64) -> Arc<rl_web::PathBoard> {
                 },
             ],
             as_path: vec![13335],
+            diagnosis: Some(rl_path::diagnose::Diagnosis {
+                hops: Vec::new(),
+                first_bad_hop: Some(2),
+                first_bad_asn: Some(13335),
+                first_bad_org: Some("CLOUDFLARENET".into()),
+                reached: true,
+                summary: String::new(),
+            }),
         },
     );
     board
@@ -877,6 +885,19 @@ async fn paths_give_the_hop_table_with_names_and_as_numbers() {
     assert_eq!(r["country"], "US");
     assert_eq!(r["rdns"], "one.one.one.one");
     assert_eq!(r["share_pct"], 100.0);
+    // Loss from the destination on, named with its AS (§21.11 H2).
+    let d = &v["diagnosis"];
+    assert_eq!(d["first_bad_hop"], 2, "{d}");
+    assert_eq!(d["first_bad_asn"], 13335);
+    assert_eq!(d["hops"][0]["label"], "ok");
+    assert_eq!(d["hops"][1]["label"], "origin");
+    assert!(
+        d["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("First bad hop: the destination, AS13335 CLOUDFLARENET (loss)"),
+        "{d}"
+    );
 
     // Past a day the hop series stand in: same loss, no responders.
     let long = format!("from={}&to={}", T0 - 2 * 86_400_000, T0 + 60_000);
@@ -886,6 +907,8 @@ async fn paths_give_the_hop_table_with_names_and_as_numbers() {
     assert_eq!(v["source"], "hop_series");
     assert_eq!(v["hops"][1]["loss_pct"], 25.0);
     assert_eq!(v["hops"][1]["responders"], serde_json::json!([]));
+    // The last hop series is taken as the destination.
+    assert_eq!(v["diagnosis"]["first_bad_hop"], 2, "{}", v["diagnosis"]);
 
     // A hop series has a timeline like any series.
     let (st, _, body) = get(
@@ -932,6 +955,10 @@ async fn path_versions_and_metrics() {
         format!("routelith_path_hops{{{labels}}} 2"),
         format!("routelith_path_changes_total{{{labels}}} 1"),
         format!("routelith_path_first_loss_hop{{{labels}}} 2"),
+        format!("routelith_path_first_bad_hop{{{labels}}} 2"),
+        format!(
+            "routelith_path_first_bad_asn_info{{{labels},asn=\"13335\",org=\"CLOUDFLARENET\"}} 1"
+        ),
         format!("routelith_path_hop_loss_ratio{{{labels},ttl=\"2\"}} 0.25"),
         format!("routelith_path_hop_rtt_seconds{{{labels},ttl=\"2\"}} 0.009"),
     ] {

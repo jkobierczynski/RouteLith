@@ -18,6 +18,10 @@
 # the right diff, and its alert, and the ECMP hop none (§21.10 "Route
 # change"). `ctl report path` reads the hop series and raw sweeps back:
 # 30 % loss on hop 3's series only (§21.10 "Hop series"), every sweep kept.
+# Each of these traces is diagnosed (§21.11 H2): the rate-limited hop is
+# `rate_limited` with no bad hop, the lossy link names hop 4 as `origin`, a
+# constant 20 ms step at hop 3 is `distance` and a variable one there is
+# `congestion`, the first bad hop.
 # The fake path's random loss is seeded, so a run is repeatable.
 #
 # Works where veth and netem are missing (the cloud sandbox), as long as
@@ -123,6 +127,26 @@ print(f"PASS {name}")
 EOF
 }
 
+# diag NAME JSON LABELS(space-separated, per hop) FIRST_BAD(0 = none)
+diag() {
+    python3 - "$@" <<'EOF'
+import json, sys
+name, path, labels, first = sys.argv[1:5]
+d = json.load(open(path)).get("diagnosis")
+if d is None:
+    print(f"FAIL {name} diagnosis: none")
+    sys.exit(1)
+got = [h["label"] for h in d["hops"]]
+want = labels.split()
+bad = d.get("first_bad_hop") or 0
+print(f"  {name}: {' '.join(got)}; {d['summary']}")
+if got != want or bad != int(first):
+    print(f"FAIL {name} diagnosis: labels {got} first bad {bad}, want {want} first bad {first}")
+    sys.exit(1)
+print(f"PASS {name} diagnosis")
+EOF
+}
+
 run_trace() { # FAMILY DEST OUTFILE
     setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
         "$BIN" trace --json -c "$SWEEPS" -i 100ms -W 1s "$1" "$2" > "$3"
@@ -134,6 +158,7 @@ for fam in $FAMILIES; do
     dest=198.51.100.10; [[ $fam == 6 ]] && dest=2001:db8:100::10
     run_trace "-$fam" "$dest" "$OUT/rate-$fam.json" || true
     check "ipv$fam rate-limited hop" "$OUT/rate-$fam.json" 5 "0 0 30 0 0" "$dest" "$RTT_TOL_MS" 2 || status=1
+    diag "ipv$fam rate-limited hop" "$OUT/rate-$fam.json" "ok ok rate_limited ok ok" 0 || status=1
 done
 
 start_sim HOPS=5 LOSSY=3 LOSS=0 FORWARD_LOSS=0.2 HOP_DELAY_MS=2 SEED=2
@@ -141,7 +166,17 @@ for fam in $FAMILIES; do
     dest=198.51.100.10; [[ $fam == 6 ]] && dest=2001:db8:100::10
     run_trace "-$fam" "$dest" "$OUT/link-$fam.json" || true
     check "ipv$fam lossy link" "$OUT/link-$fam.json" 5 "0 0 0 20 20" "$dest" "$RTT_TOL_MS" 2 || status=1
+    diag "ipv$fam lossy link" "$OUT/link-$fam.json" "ok ok ok origin downstream" 4 || status=1
 done
+
+# Latency steps from hop 3 on: constant (a long link), then variable (a
+# congested one). Only the diagnosis is checked; IPv4 is enough.
+start_sim HOPS=5 LOSSY=0 LOSS=0 HOP_DELAY_MS=2 STEP_HOP=3 STEP_MS=20 SEED=4
+run_trace -4 198.51.100.10 "$OUT/step.json" || true
+diag "distance step" "$OUT/step.json" "ok ok distance ok ok" 0 || status=1
+start_sim HOPS=5 LOSSY=0 LOSS=0 HOP_DELAY_MS=2 STEP_HOP=3 STEP_MS=5 JITTER_MS=40 SEED=5
+run_trace -4 198.51.100.10 "$OUT/congestion.json" || true
+diag "congestion step" "$OUT/congestion.json" "ok ok congestion ok ok" 3 || status=1
 
 # The server: a continuous trace at 0.5 s with 10 s hop rounds, hop 2
 # load-balanced over two routers; 20 s before the end the route switches
@@ -278,6 +313,11 @@ if ecmp != ["192.0.2.102", "192.0.2.2"]:
     fail.append(f"hop 2 responders {ecmp}, want 192.0.2.2 and 192.0.2.102")
 if not hops[-1]["is_dest"]:
     fail.append("the last hop is not the destination")
+# Hop 3 drops its own replies only (§21.11 H2).
+d = r.get("diagnosis") or {}
+labels = [h["label"] for h in d.get("hops", [])]
+if labels != ["ok", "ok", "rate_limited", "ok", "ok"] or d.get("first_bad_hop"):
+    fail.append(f"diagnosis {labels}, first bad hop {d.get('first_bad_hop')}: {d.get('summary')}")
 if fail:
     print(f"FAIL path API from {vantage}: " + "; ".join(fail))
     sys.exit(1)
@@ -348,6 +388,23 @@ if fail:
     sys.exit(1)
 print(f"PASS shared hop ({shared[0]['message']})")
 SHAREDEOF
+# The diagnosis on /metrics (§21.11 H3): loss from hop 3 on for sa, at
+# the destination (hop 5) only for sc, none for dest's rate-limited hop.
+python3 - "$UI_PORT" <<'METRICSEOF' || status=1
+import re, sys, urllib.request
+body = urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/metrics", timeout=10).read().decode()
+got = {}
+for m in re.finditer(r'^routelith_path_first_bad_hop\{([^}]*)\} (\S+)$', body, re.M):
+    labels = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
+    if labels.get("vantage") == "home":
+        got[labels["target"]] = float(m.group(2))
+want = {"sa": 3, "sb": 3, "sc": 5, "dest": 0}
+bad = {t: got.get(t) for t, v in want.items() if got.get(t) != v}
+if bad:
+    print(f"FAIL first bad hop on /metrics: {bad}, want {want}")
+    sys.exit(1)
+print(f"PASS first bad hop on /metrics ({got})")
+METRICSEOF
 # Switch the route: one route_changed within 3 sweeps (1.5 s) with the
 # right diff, its alert, and no change before it from hop 2's ECMP.
 SWITCH_MS=$(date +%s%3N)
