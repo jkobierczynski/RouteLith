@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::{Completed, MAX_SLEEP, Outcome, RESOLVE_TIMEOUT, Sink, next_slot, phase_offset};
-use crate::{resolve, system_time, wall_us};
+use crate::{Want, resolve, system_time, wall_us};
 
 /// One traced target and family.
 #[derive(Debug, Clone)]
@@ -113,12 +113,16 @@ fn sample(hop: &Hop) -> Sample {
     }
 }
 
-/// Run one step's `n` sweeps, sweep `i` starting `i × interval` after now.
-/// Each sweep goes to `sweeps` as it finishes; returns them in start order.
-pub async fn run_step(
+/// Run one step's sweeps: they start `interval` apart (further apart
+/// when the trace budget is exceeded) within the step's `n × interval`,
+/// so a stretched step runs fewer of them. The time of the next sweep
+/// carries over to the next step; a step that would get none still runs
+/// one, at its start.
+async fn run_step(
     tracer: Arc<dyn Tracer>,
     session: Arc<Mutex<Session>>,
     n: u32,
+    want: &Want,
     on_sweep: impl Fn(Sweep) + Send + Sync + 'static,
 ) -> Vec<Sweep> {
     let plan = session
@@ -127,19 +131,29 @@ pub async fn run_step(
         .plan();
     let on_sweep = Arc::new(on_sweep);
     let t0 = Instant::now();
+    let end = t0 + plan.interval * n;
+    let per_s = plan.interval.as_secs_f64().max(1e-3);
     let mut tasks = Vec::with_capacity(n as usize);
-    for i in 0..n {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut at = match want.next_sweep() {
+        Some(due) if due > t0 && due < end => due,
+        _ => t0,
+    };
+    loop {
+        tokio::time::sleep_until(at).await;
+        let count = session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_count();
+        want.set(f64::from(count) / per_s);
         let (tracer, session, on_sweep) = (
             Arc::clone(&tracer),
             Arc::clone(&session),
             Arc::clone(&on_sweep),
         );
         tasks.push(tokio::spawn(async move {
-            tokio::time::sleep_until(t0 + plan.interval * i).await;
-            let count = session
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .next_count();
             let sweep = rl_path::run_sweep(tracer, count, plan).await;
             session
                 .lock()
@@ -148,6 +162,11 @@ pub async fn run_step(
             on_sweep(sweep.clone());
             sweep
         }));
+        at += plan.interval.mul_f64(want.budget().factor());
+        if at >= end {
+            want.set_next_sweep(at);
+            break;
+        }
     }
     let mut out = Vec::with_capacity(tasks.len());
     for t in tasks {
@@ -183,6 +202,7 @@ pub async fn run_trace(
     let mut tracer: Option<Arc<dyn Tracer>> = None;
     let mut last_error: Option<String> = None;
     let mut steps = JoinSet::new();
+    let want = Arc::new(crate::trace_budget().join());
     let mut slot = next_slot(wall_us(), step, offset);
     // An on_alert trace starts now (§21.9 P12), with the rest of the
     // current step: fewer sweeps, under the step's own start.
@@ -259,16 +279,17 @@ pub async fn run_trace(
             *session.lock().unwrap_or_else(PoisonError::into_inner) = Session::new(plan);
         }
         tracer = Some(Arc::clone(&t));
-        let (session, sink, sweeps, job) = (
+        let (session, sink, sweeps, job, want) = (
             Arc::clone(&session),
             Arc::clone(&sink),
             Arc::clone(&sweeps),
             job.clone(),
+            Arc::clone(&want),
         );
         steps.spawn(async move {
             let raw = job.raw_series;
             let dest = t.dest();
-            let done = run_step(t, session, this_n, move |s| {
+            let done = run_step(t, session, this_n, &want, move |s| {
                 let _ = sweeps(raw, s);
             })
             .await;
@@ -398,7 +419,9 @@ mod tests {
         let seen = Arc::new(Mutex::new(0));
         let counter = Arc::clone(&seen);
         let t0 = Instant::now();
-        let sweeps = run_step(Arc::new(Fake), Arc::clone(&session), 4, move |_| {
+        let budget = crate::TraceBudget::new(1000);
+        let want = budget.join();
+        let sweeps = run_step(Arc::new(Fake), Arc::clone(&session), 4, &want, move |_| {
             *counter.lock().unwrap() += 1;
         })
         .await;
@@ -413,5 +436,63 @@ mod tests {
         let rounds = hop_rounds(SystemTime::UNIX_EPOCH, ip(100), &sweeps);
         assert_eq!(rounds.len(), 3, "nothing past the destination");
         assert!(rounds.iter().all(|(_, r)| r.samples.len() == 4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn over_the_budget_a_step_runs_fewer_sweeps_further_apart() {
+        let session = Arc::new(Mutex::new(Session::new(SweepPlan {
+            interval: Duration::from_millis(2500),
+            max_ttl: 10,
+            timeout: TRACE_TIMEOUT,
+        })));
+        let budget = crate::TraceBudget::new(2);
+        let want = budget.join();
+        // Another trace already wants 6 probes/s; with this one's 4 (10
+        // TTLs every 2.5 s) the cap of 2 stretches sweeps 5 times.
+        let other = budget.join();
+        other.set(6.0);
+        let sweeps = run_step(Arc::new(Fake), Arc::clone(&session), 8, &want, |_| {}).await;
+        // The next sweep, at 12.5 s, knows the destination is 3 TTLs away
+        // (1.2 probes/s, a factor of 3.6): the next would be at 21.5 s,
+        // past the step's 20 s.
+        assert_eq!(sweeps.len(), 2, "{}", sweeps.len());
+        drop((other, want));
+        // Within the cap again, a trace starting now runs every sweep.
+        let fresh = budget.join();
+        let sweeps = run_step(Arc::new(Fake), Arc::clone(&session), 8, &fresh, |_| {}).await;
+        assert_eq!(sweeps.len(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stretched_interval_carries_over_into_the_next_step() {
+        // Three TTLs every 2.5 s (1.2 probes/s) next to 14.8 probes/s of
+        // other traces, against a cap of 10: sweeps run 4 s apart. Steps
+        // of 5 s (two intervals) then hold sweeps at 0 and 4 s, 8 s, and
+        // 12 s; restarting each step at its start would give six.
+        let session = Arc::new(Mutex::new(Session::new(SweepPlan {
+            interval: Duration::from_millis(2500),
+            max_ttl: 3,
+            timeout: TRACE_TIMEOUT,
+        })));
+        let budget = crate::TraceBudget::new(10);
+        let other = budget.join();
+        other.set(14.8);
+        let want = Arc::new(budget.join());
+        let t0 = Instant::now();
+        let mut steps = Vec::new();
+        for k in 0..3u32 {
+            tokio::time::sleep_until(t0 + Duration::from_secs(5) * k).await;
+            let (session, want) = (Arc::clone(&session), Arc::clone(&want));
+            steps.push(tokio::spawn(async move {
+                run_step(Arc::new(Fake), session, 2, &want, |_| {})
+                    .await
+                    .len()
+            }));
+        }
+        let mut counts = Vec::new();
+        for s in steps {
+            counts.push(s.await.unwrap());
+        }
+        assert_eq!(counts, vec![2, 1, 1]);
     }
 }

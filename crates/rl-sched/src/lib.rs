@@ -16,6 +16,7 @@
 //! - **Rate limit:** the ICMP probe shares an `rl_probe::RateLimiter`.
 #![forbid(unsafe_code)]
 
+mod budget;
 mod hist;
 pub mod trace;
 
@@ -30,6 +31,10 @@ use rl_probe::Probe;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+pub use budget::{
+    DEFAULT_TRACE_MAX_PPS, DEFAULT_TRACE_MAX_PPS_WINDOWS, TraceBudget, Want, default_trace_max_pps,
+    set_trace_max_pps, trace_budget,
+};
 pub use hist::Histogram;
 pub use trace::{OpenTracer, SweepSink, TraceJob, run_trace};
 

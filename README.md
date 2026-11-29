@@ -178,6 +178,13 @@ a series of its own named `<target>#<ttl>` (`routelith ctl render --target
 web --last 10m` prints the hops (loss, RTT and responders) from the store,
 `--json` for scripts, `--vantage <agent>` for an agent's trace. At most `max_trace_targets` (50) targets are traced;
 the rest are refused with a warning, and traces count against `max_pps`.
+All traces together send at most `trace_max_pps` probes a second (25 on
+Windows, where each probe costs about 1.75 ms of CPU in the ICMP API; 100
+elsewhere). Past it, every trace's sweeps run evenly further apart than
+`trace_interval` (at least one per `trace_step`), and the log says by how
+much. The cap also spares the first routers on the path: home routers
+often answer only a few Time Exceeded a second and drop traffic when
+flooded.
 
 In the web UI, a traced target's page links to its path view
 (`#/path/<target>`, with `vantage` and `family` when there are several):
@@ -411,7 +418,7 @@ per hop, through its spool like any other round, so an outage loses no
 sweeps. `max_trace_targets` counts per vantage. An agent traces only
 when it may send ICMP (it then lists `trace` among what it can measure)
 and only what its `allow` list lets it (`icmp` and the target's address),
-at most 50 paths and within its `max_pps`; the rest are refused, with
+at most 50 paths, within its `max_pps` and its own `trace_max_pps`; the rest are refused, with
 why, like any series. Agents older than the server do not trace: the
 server leaves their traces out and lists them as refused.
 Every 30 seconds the server measures the agent's clock against its own,

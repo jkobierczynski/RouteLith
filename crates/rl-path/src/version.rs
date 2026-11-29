@@ -170,6 +170,49 @@ impl Seen {
     }
 }
 
+/// Whether complete `v` and `s` end at the same responder and differ in
+/// length only by TTLs that never answered: a probe lost just before the
+/// destination lets the destination's reply come at a later TTL, which is
+/// not a different route.
+fn silent_gap(v: &PathVersion, s: &Seen) -> bool {
+    let (lv, ls) = (v.hops.len(), s.hops.len());
+    if !(v.complete && s.complete) || lv == ls || lv == 0 || ls == 0 {
+        return false;
+    }
+    let Some(Some(end)) = s.hops.last() else {
+        return false;
+    };
+    if !v.hops[lv - 1].contains(end) {
+        return false;
+    }
+    if ls > lv {
+        s.hops[lv - 1..ls - 1].iter().all(Option::is_none)
+    } else {
+        v.hops[ls - 1..lv - 1].iter().all(Vec::is_empty)
+    }
+}
+
+/// Line up `v` and `s` when [`silent_gap`] holds: the shorter one wins,
+/// dropping only TTLs that never answered.
+fn align(v: &mut PathVersion, s: &mut Seen) {
+    if !silent_gap(v, s) {
+        return;
+    }
+    let ls = s.hops.len();
+    if ls < v.hops.len() {
+        let end = v.hops.pop().unwrap_or_default();
+        v.hops.truncate(ls - 1);
+        v.hops.push(end);
+    } else {
+        let keep = v.hops.len() - 1;
+        let end = (s.hops[ls - 1], s.rtts[ls - 1]);
+        s.hops.truncate(keep);
+        s.rtts.truncate(keep);
+        s.hops.push(end.0);
+        s.rtts.push(end.1);
+    }
+}
+
 /// Whether `s` fits `v`: each answer is one of its TTL's responders (or
 /// that TTL never answered), and a complete path keeps its length.
 fn fits(v: &PathVersion, s: &Seen) -> bool {
@@ -307,7 +350,10 @@ impl Tracker {
 
     /// Take one sweep; `Some` when it confirms a new path version.
     pub fn observe(&mut self, r: &TraceRecord) -> Option<Change> {
-        let s = Seen::of(r);
+        let mut s = Seen::of(r);
+        if let Some(cur) = self.versions.last_mut() {
+            align(cur, &mut s);
+        }
         if self.window.len() == ECMP_WINDOW {
             self.window.pop_front();
         }
@@ -350,11 +396,13 @@ impl Tracker {
         // over the current version's load-balanced routers, they agree.
         let mut cand = version_of(cur.version + 1, &self.pending[0]);
         for p in &self.pending[1..] {
-            if !agrees(&cand, p, cur) {
+            let mut p = p.clone();
+            align(&mut cand, &mut p);
+            if !agrees(&cand, &p, cur) {
                 self.pending.remove(0);
                 return None;
             }
-            merge(&mut cand, p);
+            merge(&mut cand, &p);
         }
         // A hop that kept to the current routers keeps its whole set.
         for (i, set) in cand.hops.iter_mut().enumerate() {
@@ -636,6 +684,53 @@ mod tests {
         let c = t.observe(&sweep(8, &[1, 9, 8])).unwrap();
         assert_eq!(c.after.hops.len(), 4);
         assert_eq!(c.diff.len(), 3, "{c:?}");
+    }
+
+    #[test]
+    fn a_destination_one_ttl_late_is_not_a_route_change() {
+        let mut t = Tracker::new(Vec::new());
+        feed(&mut t, 0, 25, &[1, 2, 3]);
+        // Heavy loss: the TTL-4 probe (the destination) is lost, so the
+        // destination answers at TTL 5. Silent TTLs alone do not make a
+        // longer path.
+        let changes: Vec<Change> = (25..40)
+            .filter_map(|i| {
+                let routers: &[u8] = match i % 4 {
+                    0 => &[1, 0, 3, 0],
+                    1 => &[0, 2, 3, 0],
+                    2 => &[1, 2, 0, 0],
+                    _ => &[1, 0, 3],
+                };
+                t.observe(&sweep(i, routers))
+            })
+            .collect();
+        assert!(changes.is_empty(), "{changes:?}");
+        let cur = t.current().unwrap();
+        assert_eq!(cur.version, 1);
+        assert_eq!(cur.hops.len(), 4);
+    }
+
+    #[test]
+    fn a_first_version_with_a_late_destination_shrinks_instead_of_changing() {
+        let mut t = Tracker::new(Vec::new());
+        // The first sweep lost the destination's TTL-3 probe, so the
+        // version starts one TTL too long.
+        assert!(t.observe(&sweep(0, &[1, 2, 0])).is_none());
+        assert_eq!(t.current().unwrap().hops.len(), 4);
+        assert!(feed(&mut t, 1, 30, &[1, 2]).is_empty());
+        let cur = t.current().unwrap();
+        assert_eq!(cur.version, 1);
+        assert_eq!(cur.hops, vec![vec![ip(1)], vec![ip(2)], vec![ip(DEST)]]);
+    }
+
+    #[test]
+    fn a_longer_path_with_a_silent_router_is_still_a_change_once_it_answers() {
+        let mut t = Tracker::new(Vec::new());
+        feed(&mut t, 0, 25, &[1, 2]);
+        // A new router at TTL 3 that answers is a longer route.
+        let c = feed(&mut t, 25, 3, &[1, 2, 9]);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].after.hops.len(), 4);
     }
 
     #[test]

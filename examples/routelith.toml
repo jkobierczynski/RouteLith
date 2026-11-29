@@ -14,6 +14,7 @@ data_dir = "/var/lib/routelith"
 # listen_agents = "0.0.0.0:4443"  # accept agents (gRPC, mutual TLS); off unless set
 # max_trace_targets = 50  # most continuous traces from this vantage
 # trace_raw_days = 7      # days every sweep of a trace is kept
+# trace_max_pps = 100     # trace probes per second, all traces together (25 on Windows)
 # asn_db = "/var/lib/routelith/ip2asn-combined.tsv.gz"  # iptoasn.com file: AS numbers of trace hops
 # prometheus_hops = false  # /metrics: loss and RTT of every trace hop too
 

@@ -188,6 +188,10 @@ pub(crate) async fn serve(path: &Path, signal: impl std::future::Future<Output =
     }
     tokio::pin!(signal);
     let outbox = Arc::new(Outbox::new(spool));
+    rl_sched::set_trace_max_pps(
+        cfg.trace_max_pps
+            .unwrap_or_else(rl_sched::default_trace_max_pps),
+    );
     let mut m = Measuring::new(&id.name, cfg.max_pps, outbox.clone());
     m.allow = Arc::new(cfg.allow.clone());
     let mut backoff = Backoff::default();
