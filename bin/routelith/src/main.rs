@@ -18,6 +18,7 @@ mod render;
 mod report;
 mod server;
 mod service;
+mod sharedhop;
 mod trace;
 mod user;
 mod verify;

@@ -60,6 +60,12 @@ pub enum EventKind {
     /// An on_alert trace was not started: over `max_trace_targets` or
     /// `max_pps` (P11).
     TraceSkipped,
+    /// Two or more traced targets of one vantage alert, and the problem
+    /// starts at a hop their paths share (§21.9 P13): `to` is the hop,
+    /// `targets` the targets.
+    SharedHop,
+    /// That hop no longer explains them; `since` is when it was raised.
+    SharedHopCleared,
     /// A kind written by a newer version.
     #[serde(other)]
     Unknown,
@@ -85,6 +91,8 @@ impl EventKind {
             EventKind::TraceStarted => "trace_started",
             EventKind::TraceStopped => "trace_stopped",
             EventKind::TraceSkipped => "trace_skipped",
+            EventKind::SharedHop => "shared_hop",
+            EventKind::SharedHopCleared => "shared_hop_cleared",
             EventKind::Unknown => "unknown",
         }
     }
@@ -135,6 +143,9 @@ pub struct Event {
     /// vantages that matched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vantages: Vec<String>,
+    /// For a shared hop, the targets behind it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// One line for people.
     #[serde(default)]
     pub message: String,
@@ -159,6 +170,7 @@ impl Event {
             suppressed_by: None,
             late: false,
             vantages: Vec::new(),
+            targets: Vec::new(),
             message: message.into(),
         }
     }

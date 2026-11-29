@@ -38,6 +38,8 @@ pub fn event_id(kind: EventKind) -> (u32, Level) {
         EventKind::TraceStarted => (1102, Level::Information),
         EventKind::TraceStopped => (1103, Level::Information),
         EventKind::TraceSkipped => (1104, Level::Warning),
+        EventKind::SharedHop => (1105, Level::Warning),
+        EventKind::SharedHopCleared => (1106, Level::Information),
         EventKind::Unknown => (3099, Level::Information),
     }
 }

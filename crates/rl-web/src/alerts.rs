@@ -197,7 +197,7 @@ pub(crate) async fn events(
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     if let Some(t) = &q.target {
-        events.retain(|e| e.target.as_deref() == Some(t.as_str()));
+        events.retain(|e| e.target.as_deref() == Some(t.as_str()) || e.targets.contains(t));
     }
     events.reverse();
     let more = events.len() > limit;

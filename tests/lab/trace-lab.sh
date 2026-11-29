@@ -149,8 +149,11 @@ done
 # (§21.9 P10): its sweeps and hop rounds come in over the agent stream.
 # "dest2", the same path, is traced on alert (§21.9 P12) from both: its
 # alert "always" raises on the first round, which starts the trace (the
-# agent's when the server tells it) and pins it.
-start_sim HOPS=5 LOSSY=3 LOSS=0.3 FORWARD_LOSS=0 HOP_DELAY_MS=2 SEED=3 ECMP_HOP=2 SWITCH_FROM=3
+# agent's when the server tells it) and pins it. Behind the same routers,
+# "sa" and "sb" lose 30 % from hop 3 on and "sc" at its destination only
+# (§21.9 P13): one shared_hop names hop 3 for sa and sb, none for sc.
+start_sim HOPS=5 LOSSY=3 LOSS=0.3 HOP_DELAY_MS=2 SEED=3 ECMP_HOP=2 SWITCH_FROM=3 \
+    DESTS=10,11,12,13 FORWARD_LOSS=0.3 FORWARD_LOSS_DESTS=11,12 DEST_LOSS=13:0.3
 # nobody needs to reach the data directory inside mktemp's 0700 folder.
 chmod 755 "$OUT"
 mkdir "$OUT/data" "$OUT/agent"
@@ -205,6 +208,35 @@ alerts = ["always"]
   trace_step = "10s"
   trace_hold = "20s"
   max_ttl = 8
+
+[[alert]]
+name = "lossy"
+metric = "loss"
+condition = "> 5%"
+for = "1 rounds"
+
+[[group]]
+name = "lab3"
+alerts = ["lossy"]
+step = "10s"
+pings = 20
+spread = "5s"
+trace = "continuous"
+trace_interval = "500ms"
+trace_step = "10s"
+max_ttl = 8
+
+  [[group.target]]
+  name = "sa"
+  host = "198.51.100.11"
+
+  [[group.target]]
+  name = "sb"
+  host = "198.51.100.12"
+
+  [[group.target]]
+  name = "sc"
+  host = "198.51.100.13"
 EOF
 as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all "$@"; }
 TOKEN=$(as_nobody "$BIN" ctl agent add edge -c "$OUT/server.toml" | grep -o 'rlt1-[^ ]*')
@@ -296,6 +328,26 @@ for vantage in ("home", "edge"):
     print(f"PASS on_alert trace from {vantage} ({started[0]['t'] - raised[0]['t']} ms after the alert's round, {r['sweeps']} sweeps, pin {pins[0]['id']})")
 sys.exit(status)
 ALERTEOF
+# The shared hop: one, hop 3 (192.0.2.3), for sa and sb; sc alerts, alone.
+python3 - "$UI_PORT" <<'SHAREDEOF' || status=1
+import json, sys, urllib.request
+base = f"http://127.0.0.1:{sys.argv[1]}/api/v1"
+ev = json.load(urllib.request.urlopen(f"{base}/events?limit=1000", timeout=10))["events"]
+shared = [e for e in ev if e["kind"] == "shared_hop"]
+fail = []
+if len(shared) != 1:
+    fail.append(f"{len(shared)} shared_hop events, want 1: {[e['message'] for e in shared]}")
+else:
+    e = shared[0]
+    if e.get("to") != "192.0.2.3" or e.get("targets") != ["sa", "sb"] or e["vantage"] != "home":
+        fail.append(f"shared hop {e.get('to')} for {e.get('targets')} from {e['vantage']}")
+if not any(e["kind"] == "alert_raised" and e.get("target") == "sc" for e in ev):
+    fail.append("no alert for sc")
+if fail:
+    print("FAIL shared hop: " + "; ".join(fail))
+    sys.exit(1)
+print(f"PASS shared hop ({shared[0]['message']})")
+SHAREDEOF
 # Switch the route: one route_changed within 3 sweeps (1.5 s) with the
 # right diff, its alert, and no change before it from hop 2's ECMP.
 SWITCH_MS=$(date +%s%3N)

@@ -523,6 +523,28 @@ impl Captures {
         Ok(until)
     }
 
+    /// The raised alerts on traced targets: their pins still open.
+    pub(crate) fn open_alerts(&self) -> Vec<crate::sharedhop::Affected> {
+        let st = self.lock();
+        st.pins
+            .values()
+            .filter(|p| p.to_ms.is_none())
+            .filter_map(|p| {
+                let rule = p.rule.clone()?;
+                let e = self.entries.iter().find(|e| e.raw_series == p.raw_series)?;
+                Some(crate::sharedhop::Affected {
+                    raw_series: p.raw_series,
+                    vantage: p.vantage.clone(),
+                    target: p.target.clone(),
+                    family: p.family.clone(),
+                    rule,
+                    since_ms: p.from_ms + e.step_ms,
+                    step_ms: e.step_ms,
+                })
+            })
+            .collect()
+    }
+
     fn emit(&self, events: Vec<Event>) {
         let senders = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(s) = senders.as_ref() {

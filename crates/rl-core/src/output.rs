@@ -67,7 +67,7 @@ pub struct EventFilter {
 }
 
 /// The event kinds an `events` list may name.
-pub const EVENT_KINDS: [&str; 17] = [
+pub const EVENT_KINDS: [&str; 19] = [
     "alert_raised",
     "alert_cleared",
     "ip_changed",
@@ -85,6 +85,8 @@ pub const EVENT_KINDS: [&str; 17] = [
     "trace_started",
     "trace_stopped",
     "trace_skipped",
+    "shared_hop",
+    "shared_hop_cleared",
 ];
 
 /// A syslog receiver (RFC 5424 or RFC 3164).

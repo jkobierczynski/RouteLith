@@ -184,6 +184,18 @@ fn filters_pick_events() {
         ..Default::default()
     };
     assert!(passes(&loud, &quiet, &groups));
+    // A shared hop names its targets: a target or group filter takes it
+    // if one of them is wanted.
+    let mut hop = Event::new(1, EventKind::SharedHop, "home", "shared hop 192.0.2.3");
+    hop.targets = vec!["web".into(), "gw".into()];
+    assert!(passes(&targets_only, &hop, &groups));
+    let core = EventFilter {
+        groups: vec!["Core".into()],
+        ..Default::default()
+    };
+    assert!(passes(&core, &hop, &groups));
+    hop.targets = vec!["web".into()];
+    assert!(!passes(&targets_only, &hop, &groups));
 }
 
 /// Reads one octet-counted frame.

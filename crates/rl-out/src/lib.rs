@@ -315,11 +315,17 @@ pub fn passes(f: &EventFilter, e: &Event, groups: &HashMap<String, String>) -> b
         return false;
     }
     if !f.targets.is_empty() || !f.groups.is_empty() {
-        let Some(t) = e.target.as_deref() else {
-            return false;
+        // A shared hop has its targets instead of one.
+        let named: Vec<&str> = e
+            .target
+            .as_deref()
+            .into_iter()
+            .chain(e.targets.iter().map(String::as_str))
+            .collect();
+        let wanted = |t: &str| {
+            f.targets.iter().any(|x| x == t) || groups.get(t).is_some_and(|g| f.groups.contains(g))
         };
-        let in_group = groups.get(t).is_some_and(|g| f.groups.contains(g));
-        if !f.targets.iter().any(|x| x == t) && !in_group {
+        if !named.into_iter().any(wanted) {
             return false;
         }
     }
