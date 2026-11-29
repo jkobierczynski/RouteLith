@@ -86,16 +86,45 @@ pub struct TraceWorker {
 }
 
 struct Shared {
-    v4: Option<IcmpHandle>,
-    v6: Option<IcmpHandle>,
+    /// Several handles per family: Windows keeps a handle's pending
+    /// requests together, and with hundreds waiting out their timeout on
+    /// one handle every request costs kernel time in proportion. Requests
+    /// are spread over them by destination.
+    v4: Vec<IcmpHandle>,
+    v6: Vec<IcmpHandle>,
     stop: AtomicBool,
+}
+
+/// Handles per address family, unless `RL_ICMP_HANDLES` says otherwise.
+const HANDLES: usize = 32;
+
+fn handle_count() -> usize {
+    std::env::var("RL_ICMP_HANDLES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(HANDLES)
+        .clamp(1, 256)
+}
+
+/// The handle a destination's requests go to.
+fn shard(dest: IpAddr, n: usize) -> usize {
+    let h = match dest {
+        IpAddr::V4(a) => u64::from(u32::from(a)),
+        IpAddr::V6(a) => {
+            let v = u128::from(a);
+            (v as u64) ^ ((v >> 64) as u64)
+        }
+    };
+    // Fibonacci hashing spreads neighbouring addresses.
+    let mixed = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    usize::try_from(mixed).unwrap_or(0) % n.max(1)
 }
 
 impl std::fmt::Debug for TraceWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TraceWorker")
-            .field("v4", &self.shared.v4.is_some())
-            .field("v6", &self.shared.v6.is_some())
+            .field("v4", &self.shared.v4.len())
+            .field("v6", &self.shared.v6.len())
             .finish()
     }
 }
@@ -137,10 +166,30 @@ impl TraceWorker {
     pub fn start() -> io::Result<Self> {
         let v4 = IcmpHandle::open(false);
         let v6 = IcmpHandle::open(true).ok();
+        let n = handle_count();
         let v4 = match (v4, &v6) {
-            (Ok(h), _) => Some(h),
-            (Err(_), Some(_)) => None,
+            (Ok(h), _) => {
+                let mut all = vec![h];
+                while all.len() < n {
+                    all.push(IcmpHandle::open(false)?);
+                }
+                all
+            }
+            (Err(_), Some(_)) => Vec::new(),
             (Err(e), None) => return Err(e),
+        };
+        let v6 = match v6 {
+            Some(h) => {
+                let mut all = vec![h];
+                while all.len() < n {
+                    match IcmpHandle::open(true) {
+                        Ok(h) => all.push(h),
+                        Err(_) => break,
+                    }
+                }
+                all
+            }
+            None => Vec::new(),
         };
         let shared = Arc::new(Shared {
             v4,
@@ -178,9 +227,9 @@ impl TraceWorker {
     /// Whether requests to this family can be sent.
     pub fn supports(&self, v6: bool) -> bool {
         if v6 {
-            self.shared.v6.is_some()
+            !self.shared.v6.is_empty()
         } else {
-            self.shared.v4.is_some()
+            !self.shared.v4.is_empty()
         }
     }
 
@@ -281,8 +330,13 @@ unsafe extern "system" fn issue(param: usize) {
     // the request; the handle lives in `shared`, which `raw` keeps alive.
     let n = unsafe {
         let f = &mut *raw;
-        match (f.dest, &shared.v4, &shared.v6) {
-            (IpAddr::V4(dst), Some(h), _) => IcmpSendEcho2Ex(
+        let family = if f.dest.is_ipv6() {
+            &shared.v6
+        } else {
+            &shared.v4
+        };
+        match (f.dest, family.get(shard(f.dest, family.len()))) {
+            (IpAddr::V4(dst), Some(h)) => IcmpSendEcho2Ex(
                 h.raw(),
                 ptr::null_mut(),
                 Some(on_reply),
@@ -296,7 +350,7 @@ unsafe extern "system" fn issue(param: usize) {
                 reply_size,
                 f.timeout_ms,
             ),
-            (IpAddr::V6(_), _, Some(h)) => Icmp6SendEcho2(
+            (IpAddr::V6(_), Some(h)) => Icmp6SendEcho2(
                 h.raw(),
                 ptr::null_mut(),
                 Some(on_reply),
