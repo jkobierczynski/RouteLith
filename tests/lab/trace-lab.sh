@@ -248,6 +248,9 @@ alerts = ["always"]
 name = "lossy"
 metric = "loss"
 condition = "> 5%"
+# 30 % loss over 20 pings: a round with one lost (5 %) would clear and
+# re-raise it, and with it the shared hop; clear only on a clean round.
+clear = "< 1%"
 for = "1 rounds"
 
 [[group]]
