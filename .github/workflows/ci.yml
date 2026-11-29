@@ -107,6 +107,20 @@ jobs:
       - run: cargo build --release --locked -p rl-fed --example sim_agents
       - run: tests/lab/agent-scale.sh target/release/routelith target/release/examples/sim_agents
 
+  # One agent traces 50 paths at 2.5 s over a fake path on a TUN device:
+  # under 5 % of a core and 40 MB peak RSS, every trace's sweeps at the
+  # server (architecture doc §21.10, M3.5 scale).
+  trace-scale:
+    name: trace scale test (50 traces on one agent)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p routelith
+      - run: sudo tests/lab/trace-scale.sh target/release/routelith
+
   # Risk R1: timing error of the Windows ICMP API against a raw-socket
   # reference on loopback (runners are Administrator). Results go to the job
   # summary. Exit 1 (target missed) is reported, not failed, until the R1
