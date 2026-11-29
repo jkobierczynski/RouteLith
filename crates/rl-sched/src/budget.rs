@@ -59,6 +59,7 @@ impl TraceBudget {
         Want {
             budget: Arc::clone(self),
             key: self.next.fetch_add(1, Ordering::Relaxed),
+            next_sweep: Mutex::new(None),
         }
     }
 
@@ -104,6 +105,9 @@ impl TraceBudget {
 pub struct Want {
     budget: Arc<TraceBudget>,
     key: u64,
+    /// When this trace's next sweep is due, carried from one step to the
+    /// next so a stretched interval is not cut short at each step.
+    next_sweep: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Want {
@@ -118,6 +122,20 @@ impl Want {
 
     pub fn budget(&self) -> &TraceBudget {
         &self.budget
+    }
+
+    pub(crate) fn next_sweep(&self) -> Option<tokio::time::Instant> {
+        *self
+            .next_sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_next_sweep(&self, at: tokio::time::Instant) {
+        *self
+            .next_sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(at);
     }
 }
 
