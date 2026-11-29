@@ -119,6 +119,8 @@ fn a_month_of_rounds_matches_the_hand_count() {
     assert!(html.contains("99.554 %"), "availability shown");
     assert!(html.contains("3 h"), "downtime shown");
     assert!(html.contains("badge missed") && html.contains("badge met"));
+    let pdf = sla::pdf(&r);
+    assert_eq!(rl_render::pdf::check(&pdf), Ok(1));
     let csv = sla::csv(&r);
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.len(), 3);

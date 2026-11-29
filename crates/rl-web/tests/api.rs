@@ -788,7 +788,7 @@ async fn alerts_and_events() {
 }
 
 #[tokio::test]
-async fn sla_reports_come_as_html_or_csv() {
+async fn sla_reports_come_as_html_pdf_or_csv() {
     let f = fixture();
     // A past month the fixture has no rounds in.
     let (st, h, body) = get(&f.router, "/api/v1/reports/sla?month=2026-10").await;
@@ -820,7 +820,18 @@ async fn sla_reports_come_as_html_or_csv() {
     );
     assert!(line.ends_with(",no data"), "{line}");
 
-    for bad in ["month=2026-13", "month=9999-01", "format=pdf"] {
+    let (st, h, pdf) = get_bytes(&f.router, "/api/v1/reports/sla?month=2026-10&format=pdf").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h["content-type"], "application/pdf");
+    assert!(
+        h["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("routelith-sla-2026-10.pdf")
+    );
+    assert_eq!(rl_render::pdf::check(&pdf), Ok(1));
+
+    for bad in ["month=2026-13", "month=9999-01", "format=doc"] {
         let (st, _, body) = get(&f.router, &format!("/api/v1/reports/sla?{bad}")).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
@@ -963,5 +974,114 @@ async fn path_versions_and_metrics() {
         format!("routelith_path_hop_rtt_seconds{{{labels},ttl=\"2\"}} 0.009"),
     ] {
         assert!(body.lines().any(|l| l == line), "missing {line}");
+    }
+}
+
+async fn get_bytes(
+    router: &axum::Router,
+    uri: &str,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let resp = router
+        .clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body.to_vec())
+}
+
+#[tokio::test]
+async fn evidence_reports_come_as_html_or_pdf() {
+    let f = fixture();
+    let window = format!("from={T0}&to={}", T0 + 60_000);
+    let (st, h, body) = get(&f.router, &format!("/api/v1/reports/evidence/web?{window}")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(h["content-type"].to_str().unwrap().starts_with("text/html"));
+    assert!(
+        h["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("default-src 'none'")
+    );
+    // Self-contained: nothing is fetched from anywhere.
+    for needle in ["<script", "src=\"http", "href=\"http", "<link", "@import"] {
+        assert!(!body.contains(needle), "{needle} in the report");
+    }
+    for needle in [
+        "web.example",
+        "192.168.1.1",
+        "AS13335",
+        "CLOUDFLARENET",
+        "one.one.one.one",
+        "First bad hop: the destination",
+        "<svg",
+    ] {
+        assert!(body.contains(needle), "{needle} missing from the report");
+    }
+    // Both stored path versions fall in the hour before the window's end.
+    let hour = format!("from={}&to={}", T0 - 3_600_000, T0 + 60_000);
+    let (st, _, body) = get(&f.router, &format!("/api/v1/reports/evidence/web?{hour}")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("192.168.1.2"), "the older version is listed");
+
+    // Anonymised: no private address is left, the public ones stay.
+    let (st, _, body) = get(
+        &f.router,
+        &format!("/api/v1/reports/evidence/web?{hour}&anonymise=true"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(!body.contains("192.168."), "a private address is left");
+    assert!(body.contains("private hop 1"));
+    assert!(body.contains("1.1.1.1"));
+
+    let (st, h, pdf) = get_bytes(
+        &f.router,
+        &format!("/api/v1/reports/evidence/web?{window}&format=pdf"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h["content-type"], "application/pdf");
+    assert!(
+        h["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains(".pdf\""),
+        "{:?}",
+        h["content-disposition"]
+    );
+    let pages = rl_render::pdf::check(&pdf).unwrap();
+    assert!(pages >= 1);
+
+    let (st, _, pdf) = get_bytes(
+        &f.router,
+        &format!("/api/v1/reports/evidence/web?{hour}&format=pdf&anonymise=1"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    rl_render::pdf::check(&pdf).unwrap();
+
+    for (uri, want) in [
+        (
+            "/api/v1/reports/evidence/nope".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/api/v1/reports/evidence/web?{window}&format=doc"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/api/v1/reports/evidence/web?{window}&anonymise=maybe"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/v1/reports/evidence/web?from=5&to=1".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (st, _, body) = get(&f.router, &uri).await;
+        assert_eq!(st, want, "{uri}: {body}");
     }
 }

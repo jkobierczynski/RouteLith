@@ -1793,6 +1793,7 @@ dependencies = [
 name = "rl-render"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "png",
  "resvg",
 ]

@@ -618,8 +618,8 @@
     if (slas) {
       parts.push(
         " · SLA report: ",
-        link("sla", last, "html", last), " (", link("sla", last, "csv", "CSV"), ") · ",
-        link("sla", current, "html", current + " so far"), " (", link("sla", current, "csv", "CSV"), ")"
+        link("sla", last, "html", last), " (", link("sla", last, "pdf", "PDF"), ", ", link("sla", last, "csv", "CSV"), ") · ",
+        link("sla", current, "html", current + " so far"), " (", link("sla", current, "pdf", "PDF"), ", ", link("sla", current, "csv", "CSV"), ")"
       );
     }
     p.replaceChildren(...parts);
@@ -1527,6 +1527,25 @@
                 redraw();
               },
             })
+      );
+      // The evidence report (§21.11 H4) of the chosen window, else the
+      // shown range: for an ISP ticket.
+      const win = state.focus ? "from=" + Math.round(state.focus[0]) + "&to=" + Math.round(state.focus[1]) : "range=" + state.range;
+      const ev = (format, anon, text) =>
+        el("a", {
+          href: "/api/v1/reports/evidence/" + encodeURIComponent(name) + "?" + q + "&" + win + "&format=" + format + (anon ? "&anonymise=true" : ""),
+          target: "_blank",
+          rel: "noopener",
+          text,
+        });
+      head.append(
+        el(
+          "span",
+          { class: "muted evidence-links", title: "Hop table, timelines, diagnosis, route changes and alerts in one file, for a ticket" },
+          "Evidence report of " + (state.focus ? "the chosen window" : "the last " + state.range) + ": ",
+          ev("html", false, "HTML"), " · ", ev("pdf", false, "PDF"), " · private hops hidden: ",
+          ev("html", true, "HTML"), " · ", ev("pdf", true, "PDF")
+        )
       );
       const cols = ["Hop", "Responders", "AS", "Loss", "Sent", "Min", "Median", "Avg", "Max", "Last", "Jitter", "Diagnosis"];
       const diag = report.diagnosis || null;

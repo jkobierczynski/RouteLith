@@ -1,5 +1,5 @@
 //! `routelith ctl report sla` and `incidents`: a month's SLA report (doc
-//! §21.5 F13) as print-ready HTML or CSV, and its NIS2 incident timeline
+//! §21.5 F13) as print-ready HTML, PDF or CSV, and its NIS2 incident timeline
 //! (F14) as HTML, JSON or CSV, read from the store; the server may run.
 
 use std::path::PathBuf;
@@ -13,6 +13,7 @@ use rl_web::sla::{self, Month, ReportSeries};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Format {
     Html,
+    Pdf,
     Csv,
 }
 
@@ -108,12 +109,19 @@ fn report(args: &SlaArgs, now: i64) -> Result<Option<String>, (u8, String)> {
     let r = sla::build(&reader, &cfg.slas, &series, &cfg.server.vantage, month, now)
         .map_err(|e| (1, e))?;
     let body = match args.format {
-        Format::Html => sla::html(&r),
-        Format::Csv => sla::csv(&r),
+        Format::Html => sla::html(&r).into_bytes(),
+        Format::Pdf => sla::pdf(&r),
+        Format::Csv => sla::csv(&r).into_bytes(),
     };
     match &args.output {
+        None if args.format == Format::Pdf => {
+            Err((1, "a PDF needs a file: give --output (-o)".to_string()))
+        }
         None => {
-            print!("{body}");
+            use std::io::Write as _;
+            std::io::stdout()
+                .write_all(&body)
+                .map_err(|e| (2, format!("standard output: {e}")))?;
             Ok(None)
         }
         Some(path) => {

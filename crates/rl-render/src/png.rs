@@ -63,6 +63,27 @@ pub fn svg_to_png(svg: &str, scale: f32) -> Result<Vec<u8>, String> {
     pixmap.encode_png().map_err(|e| e.to_string())
 }
 
+/// Rasterise like [`svg_to_png`], as `(width, height, RGB bytes)` for a
+/// PDF (§21.11 H4): rows top first, 3 bytes a pixel, on white.
+pub fn svg_to_rgb(svg: &str, scale: f32) -> Result<(u32, u32, Vec<u8>), String> {
+    let png = svg_to_png(svg, scale)?;
+    let tree = usvg::Tree::from_str(svg, options()).map_err(|e| e.to_string())?;
+    let size = tree
+        .size()
+        .to_int_size()
+        .scale_by(scale)
+        .ok_or("empty image")?;
+    let pixmap = tiny_skia::Pixmap::decode_png(&png).map_err(|e| e.to_string())?;
+    // The background is opaque white, so the premultiplied pixels are the
+    // colours.
+    let rgb = pixmap
+        .data()
+        .chunks_exact(4)
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    Ok((size.width(), size.height(), rgb))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

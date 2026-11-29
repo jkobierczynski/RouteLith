@@ -15,12 +15,13 @@
 //! [`svg_to_png`] rasterises it with an embedded font.
 #![forbid(unsafe_code)]
 
+pub mod pdf;
 #[cfg(feature = "png")]
 mod png;
 mod svg;
 
 #[cfg(feature = "png")]
-pub use png::{MAX_PIXELS, svg_to_png};
+pub use png::{MAX_PIXELS, svg_to_png, svg_to_rgb};
 
 use std::fmt::Write as _;
 

@@ -10,6 +10,7 @@ mod alerting;
 mod calibrate;
 mod capture;
 mod check;
+mod evidence;
 mod health;
 mod import;
 mod pathreport;
@@ -103,12 +104,14 @@ enum CtlAction {
 
 #[derive(Debug, Subcommand)]
 enum ReportKind {
-    /// A month's SLA report, as print-ready HTML or CSV.
+    /// A month's SLA report, as print-ready HTML, PDF or CSV.
     Sla(report::SlaArgs),
     /// A month's NIS2 incident timeline, as HTML, JSON or CSV.
     Incidents(report::IncidentArgs),
     /// A traced target's hops over a recent window, from the store.
     Path(pathreport::PathArgs),
+    /// A traced path's evidence report for an ISP ticket, as HTML or PDF.
+    Evidence(evidence::EvidenceArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -173,6 +176,12 @@ fn main() -> ExitCode {
                 kind: ReportKind::Path(args),
             },
         } => pathreport::run(&args),
+        Command::Ctl {
+            action:
+                CtlAction::Report {
+                    kind: ReportKind::Evidence(args),
+                },
+        } => evidence::run(&args),
     }
 }
 
