@@ -461,6 +461,16 @@ pub(crate) async fn serve(
         Some(enricher.clone()),
         path_board.clone(),
     );
+    // For the diagnosis in raised alerts (§21.11 H3).
+    let trace_keys: HashMap<(String, String, String), u64> = trace_infos
+        .iter()
+        .map(|t| {
+            (
+                (t.vantage.clone(), t.target.clone(), t.family.clone()),
+                t.raw_series,
+            )
+        })
+        .collect();
     let web = match ui {
         None => None,
         Some((addr, listener, reader, tls, auth)) => {
@@ -526,6 +536,7 @@ pub(crate) async fn serve(
         });
     }
     alerting.set_captures(captures.clone());
+    alerting.set_paths(path_board.clone(), trace_keys);
     // Tells the main loop when the store thread ends early (after an error).
     let (store_done_tx, mut store_done) = tokio::sync::oneshot::channel::<()>();
     let store_latest = latest.clone();

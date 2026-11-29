@@ -230,9 +230,36 @@ type = "route_changed"   # or "as_path_changed"
 hold = "10m"             # clears once the new path held this long (1m to 24h)
 ```
 
-`/metrics` has `routelith_path_hops`, `routelith_path_changes_total` and
+Routelith also reads the hop table for you, the way an experienced
+PingPlotter user would, and labels each hop (`diagnosis` in the path API,
+the banner and Diagnosis column in the path view, the Diag column of
+`routelith trace`):
+
+| Label | Meaning |
+| --- | --- |
+| `ok` | Nothing to say. |
+| `silent` | Never answers (sends no Time Exceeded); left out of the rest. |
+| `rate_limited` | Loss or slow replies at this hop that later hops do not show: the router deprioritises replies to itself. Not a forwarding problem. |
+| `origin` | Loss of at least 2 % starts here and every later hop, the destination included, loses at least half as much. |
+| `downstream` | Carries an earlier origin's loss. |
+| `distance` | The median rises by at least 5 ms and 25 % here and stays up to the destination, with a steady spread (p90 − p10): a long link. |
+| `congestion` | The same, but the spread rises too: a variable, congested link. |
+
+The first `origin` (else the first `congestion`) is the first bad hop,
+named with its AS when `asn_db` is set, and each label carries its
+reasoning in words, such as `loss 12 %, hops 6–8 from 0 % → replies to the
+router itself are dropped`. The diagnosis needs at least 10 probes at the
+last hop. It is a hint: the numbers stay next to it. An alert raised on a
+traced target adds the diagnosis of the last ten minutes to its message
+(`; path: First bad hop: hop 7, AS64501 ...`) when it names a bad or
+rate-limited hop.
+
+`/metrics` has `routelith_path_hops`, `routelith_path_changes_total`,
 `routelith_path_first_loss_hop` (the lowest hop from which loss reaches the
-destination over the last 20 sweeps, 0 for none) per trace;
+destination over the last 20 sweeps, 0 for none) and
+`routelith_path_first_bad_hop` (the diagnosis's over the last ten minutes,
+0 for none) per trace, with `routelith_path_first_bad_asn_info{asn,org}`
+(always 1) when that hop's AS is known;
 `prometheus_hops = true` in `[server]` adds each hop's
 `routelith_path_hop_loss_ratio` and `routelith_path_hop_rtt_seconds` with a
 `ttl` label.
@@ -240,7 +267,8 @@ destination over the last 20 sweeps, 0 for none) per trace;
 `routelith trace <host>` traces from this machine with no server or
 configuration (and no root or Administrator). In a terminal it shows a
 live table, as mtr does: loss, sent, received and last, min, average,
-median, max and standard deviation of the RTT per hop, every responder of
+median, max and standard deviation of the RTT per hop, its diagnosis label
+(and the diagnosis line once there are 10 sweeps), every responder of
 a load-balanced hop with its share, and names (reverse DNS) next to the
 addresses. Keys: `p` pauses (and resumes), `r` resets the numbers, `n`
 switches between names and addresses only, `q` quits and prints the

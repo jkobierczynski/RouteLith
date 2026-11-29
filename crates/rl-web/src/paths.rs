@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::RangeQuery;
 use crate::metrics::MetricsWriter;
 use crate::{AppState, TraceInfo, error};
+use rl_path::diagnose::{Diagnosis, HopInput, Limits, diagnose};
+use rl_path::report::{PathReport, Source};
 use rl_path::version::{HopHealth, PathVersion};
 
 /// Window of the hop table unless `from` or `range` is given.
@@ -155,6 +157,7 @@ pub(crate) async fn path(
         let info = en.hops(&report.addrs(), RDNS_WAIT).await;
         report.enrich(&info);
     }
+    let diagnosis = diagnosis_of(&report, trace.max_ttl);
     Json(serde_json::json!({
         "trace": trace_json(&trace, &runs(&s)),
         "from": report.from_ms,
@@ -163,8 +166,22 @@ pub(crate) async fn path(
         "sweeps": report.sweeps,
         "rounds": report.rounds,
         "hops": report.hops,
+        "diagnosis": diagnosis,
     }))
     .into_response()
+}
+
+/// The hop diagnosis of a report (§21.11 H2). Hop series do not say where
+/// the path ended: their last row is the destination when the path is
+/// shorter than `max_ttl`.
+pub(crate) fn diagnosis_of(report: &PathReport, max_ttl: u8) -> Option<Diagnosis> {
+    let mut rows: Vec<HopInput> = report.hops.iter().map(HopInput::from).collect();
+    if report.source == Source::HopSeries && rows.len() < usize::from(max_ttl) {
+        if let Some(last) = rows.last_mut() {
+            last.is_dest = true;
+        }
+    }
+    diagnose(&rows, &Limits::default())
 }
 
 /// A trace's current path and recent hop health, by raw series id.
@@ -178,6 +195,9 @@ pub struct PathStatus {
     pub hops: Vec<HopHealth>,
     /// AS numbers of the current path, in order.
     pub as_path: Vec<u32>,
+    /// The hop diagnosis of the last ten minutes, when there were enough
+    /// sweeps (§21.11 H3).
+    pub diagnosis: Option<Diagnosis>,
 }
 
 /// What the server knows of each trace's path now.
@@ -332,6 +352,42 @@ pub(crate) fn metrics(s: &AppState, m: &mut MetricsWriter) {
             None,
             f64::from(st.first_loss_hop),
         );
+    }
+    m.family(
+        "routelith_path_first_bad_hop",
+        "gauge",
+        "First bad hop of the hop diagnosis over the last ten minutes (§8.5); 0 for none.",
+    );
+    for (t, st) in &rows {
+        let hop = st
+            .diagnosis
+            .as_ref()
+            .and_then(|d| d.first_bad_hop)
+            .unwrap_or(0);
+        emit(m, "routelith_path_first_bad_hop", t, None, f64::from(hop));
+    }
+    let with_asn: Vec<_> = rows
+        .iter()
+        .filter_map(|(t, st)| {
+            let d = st.diagnosis.as_ref()?;
+            Some((*t, d.first_bad_asn?, d.first_bad_org.clone()))
+        })
+        .collect();
+    if !with_asn.is_empty() {
+        m.family(
+            "routelith_path_first_bad_asn_info",
+            "gauge",
+            "AS of the first bad hop, as labels; always 1.",
+        );
+        for (t, asn, org) in with_asn {
+            let l = labels(t);
+            let asn = asn.to_string();
+            let org = org.as_deref().unwrap_or("").to_string();
+            let mut refs: Vec<(&str, &str)> = l.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            refs.push(("asn", &asn));
+            refs.push(("org", &org));
+            m.sample("routelith_path_first_bad_asn_info", &refs, 1.0);
+        }
     }
     if !s.prometheus_hops {
         return;

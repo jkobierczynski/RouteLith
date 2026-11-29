@@ -35,6 +35,10 @@ pub struct HopStats {
     pub max_us: Option<u64>,
     pub mean_us: Option<f64>,
     pub median_us: Option<u64>,
+    /// 10th and 90th percentile (nearest rank): the spread that tells
+    /// congestion from distance in a diagnosis.
+    pub p10_us: Option<u64>,
+    pub p90_us: Option<u64>,
     pub stddev_us: Option<f64>,
     /// Mean absolute difference of consecutive RTTs (as mtr's jitter).
     pub jitter_us: Option<f64>,
@@ -59,6 +63,16 @@ impl HopStats {
             100.0 * (self.sent - self.received) as f64 / self.sent as f64
         }
     }
+}
+
+/// The `pct`th percentile of sorted values by nearest rank; `None` for
+/// none.
+pub(crate) fn percentile(sorted: &[u64], pct: usize) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (pct * sorted.len()).div_ceil(100).max(1);
+    sorted.get(rank - 1).copied()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -202,6 +216,8 @@ impl TraceStats {
                     max_us: a.max,
                     mean_us: mean,
                     median_us: median,
+                    p10_us: percentile(&sorted, 10),
+                    p90_us: percentile(&sorted, 90),
                     stddev_us: stddev,
                     jitter_us: (a.jitter_n > 0).then(|| a.jitter_sum / a.jitter_n as f64),
                 }
@@ -281,6 +297,15 @@ mod tests {
         assert!(hops[2].is_dest && !hops[1].is_dest);
         assert_eq!(hops[2].sent, 4);
         assert_eq!(hops[2].last_us, Some(4000));
+    }
+
+    #[test]
+    fn percentiles_by_nearest_rank() {
+        let v: Vec<u64> = (1..=20).collect();
+        assert_eq!(percentile(&v, 10), Some(2));
+        assert_eq!(percentile(&v, 90), Some(18));
+        assert_eq!(percentile(&[7], 10), Some(7));
+        assert_eq!(percentile(&[], 90), None);
     }
 
     #[test]

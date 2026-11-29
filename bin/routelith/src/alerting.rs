@@ -81,9 +81,15 @@ pub(crate) struct Alerting {
     agents: Option<Arc<rl_fed::status::Board>>,
     /// On-alert traces and pinned captures (§21.9 P12).
     captures: Option<Arc<crate::capture::Captures>>,
+    /// Each trace's path status and its raw series by (vantage, target,
+    /// family), for the diagnosis in raised alerts (§21.11 H3).
+    paths: Option<(Arc<rl_web::PathBoard>, TraceKeys)>,
     /// Now, Unix milliseconds (replaced in tests).
     clock: fn() -> i64,
 }
+
+/// Each trace's raw series by (vantage, target, family).
+pub(crate) type TraceKeys = HashMap<(String, String, String), u64>;
 
 /// Build the engine and restore the last run's state.
 pub(crate) fn start(
@@ -167,6 +173,7 @@ pub(crate) fn start(
         outputs,
         agents,
         captures: None,
+        paths: None,
     };
 
     // Alerts left raised: keep them, or clear those whose rule is gone.
@@ -395,6 +402,24 @@ impl Alerting {
             self.record(e);
         }
         self.captures = Some(c);
+    }
+
+    /// Add the path diagnosis to alerts raised on traced targets.
+    pub(crate) fn set_paths(&mut self, board: Arc<rl_web::PathBoard>, traces: TraceKeys) {
+        self.paths = Some((board, traces));
+    }
+
+    /// The diagnosis banner of the trace behind `e`, if it names a bad or
+    /// rate-limited hop.
+    fn path_note(&self, e: &Event) -> Option<String> {
+        let (board, traces) = self.paths.as_ref()?;
+        let key = (e.vantage.clone(), e.target.clone()?, e.family.clone()?);
+        let d = board.get(*traces.get(&key)?)?.diagnosis?;
+        let limited = d
+            .hops
+            .iter()
+            .any(|h| h.label == rl_path::diagnose::Label::RateLimited);
+        (d.first_bad_hop.is_some() || limited).then(|| format!("; path: {}", d.summary))
     }
 
     /// Tell the captures about a raise or clear.
@@ -636,8 +661,13 @@ impl Alerting {
             e.vantage.clone_from(&self.vantage);
             e.vantages.clone_from(&t.vantages);
         }
+        let path = if t.raised {
+            self.path_note(&e).unwrap_or_default()
+        } else {
+            String::new()
+        };
         e.message = format!(
-            "{}{}{}",
+            "{}{}{path}{}",
             subject(e.target.as_deref(), e.family.as_deref()),
             t.message,
             quiet_note(quiet)
@@ -733,6 +763,50 @@ mod tests {
             .into_iter()
             .map(|e| (e.kind, e.rule))
             .collect()
+    }
+
+    #[test]
+    fn a_raised_alert_on_a_traced_target_carries_the_diagnosis() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), SLOW);
+        let mut a = start(&cfg, &series(&["slow"]), T0).unwrap();
+        a.clock = || T0 + 2 * STEP;
+        let board = Arc::new(rl_web::PathBoard::default());
+        board.set(
+            9,
+            rl_web::PathStatus {
+                diagnosis: Some(rl_path::diagnose::Diagnosis {
+                    hops: Vec::new(),
+                    first_bad_hop: Some(3),
+                    first_bad_asn: None,
+                    first_bad_org: None,
+                    reached: true,
+                    summary: "First bad hop: hop 3 (loss): loss 9.0 % from hop 3.".into(),
+                }),
+                ..rl_web::PathStatus::default()
+            },
+        );
+        let traces = HashMap::from([(("local".into(), "a".into(), "v4".into()), 9)]);
+        a.set_paths(board, traces);
+        a.round(1, &round(0, 50, "192.0.2.1"));
+        a.round(1, &round(1, 5, "192.0.2.1"));
+        let events = rl_store::read_events(dir.path(), 0, i64::MAX).unwrap();
+        let raised = events
+            .iter()
+            .find(|e| e.kind == EventKind::AlertRaised)
+            .expect("raised");
+        assert!(
+            raised
+                .message
+                .contains("; path: First bad hop: hop 3 (loss): loss 9.0 % from hop 3."),
+            "{}",
+            raised.message
+        );
+        let cleared = events
+            .iter()
+            .find(|e| e.kind == EventKind::AlertCleared)
+            .expect("cleared");
+        assert!(!cleared.message.contains("path:"), "{}", cleared.message);
     }
 
     #[test]

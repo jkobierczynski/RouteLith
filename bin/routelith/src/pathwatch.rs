@@ -2,20 +2,27 @@
 //! sweeps go through a [`Tracker`]; a new version is a `route_changed`
 //! event, and with `asn_db` a new AS path is an `as_path_changed` one. The
 //! versions are saved to `data_dir/paths/` when they change and once a
-//! minute, and the current path goes to the web side's [`PathBoard`].
+//! minute, and the current path goes to the web side's [`PathBoard`],
+//! with the hop diagnosis of the last ten minutes (§21.11 H3), redone every
+//! [`DIAGNOSE_EVERY_MS`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rl_path::enrich::{Enricher, as_path, as_path_text};
+use rl_path::diagnose::{Diagnosis, HopInput, Limits, diagnose};
+use rl_path::enrich::{AsnDb, Enricher, as_path, as_path_text};
 use rl_path::version::{Tracker, load_versions, save_versions};
 use rl_store::{Event, EventKind, TraceRecord};
 use rl_web::{PathBoard, PathStatus};
 
 /// How often changed versions (their last-seen time) are written.
 const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// The window of the diagnosis, as the path API's default.
+const DIAGNOSE_WINDOW_MS: i64 = 10 * 60_000;
+/// How often the diagnosis is redone (by sweep time).
+const DIAGNOSE_EVERY_MS: i64 = 15_000;
 
 /// A trace whose path is watched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +39,10 @@ struct Watched {
     tracker: Tracker,
     /// Versions changed since they were saved.
     dirty: bool,
+    /// The sweeps of the last [`DIAGNOSE_WINDOW_MS`], oldest first.
+    recent: VecDeque<TraceRecord>,
+    diagnosis: Option<Diagnosis>,
+    next_diagnosis_ms: i64,
 }
 
 pub(crate) struct PathWatch {
@@ -67,6 +78,9 @@ impl PathWatch {
                     watch: w,
                     tracker: Tracker::new(versions),
                     dirty: false,
+                    recent: VecDeque::new(),
+                    diagnosis: None,
+                    next_diagnosis_ms: i64::MIN,
                 },
             );
         }
@@ -93,12 +107,31 @@ impl PathWatch {
         };
         let change = w.tracker.observe(rec);
         w.dirty = true;
+        w.recent.push_back(rec.clone());
+        while w
+            .recent
+            .front()
+            .is_some_and(|r| r.ts_ms < rec.ts_ms - DIAGNOSE_WINDOW_MS)
+        {
+            w.recent.pop_front();
+        }
+        // Until there is a first diagnosis, try on every sweep.
+        if rec.ts_ms >= w.next_diagnosis_ms || w.diagnosis.is_none() {
+            w.next_diagnosis_ms = rec.ts_ms + DIAGNOSE_EVERY_MS;
+            let db = self
+                .enricher
+                .as_ref()
+                .and_then(|e| e.asn.as_ref())
+                .and_then(rl_path::enrich::AsnSource::get);
+            w.diagnosis = diagnosis_of(w.recent.make_contiguous(), db.as_deref());
+        }
         let status = PathStatus {
             current: w.tracker.current().cloned(),
             changes: w.tracker.changes(),
             first_loss_hop: w.tracker.first_loss_hop(),
             hops: w.tracker.hop_health(),
             as_path: Vec::new(),
+            diagnosis: w.diagnosis.clone(),
         };
         let watch = w.watch.clone();
         let mut events = Vec::new();
@@ -195,6 +228,26 @@ impl PathWatch {
             self.save(id);
         }
     }
+}
+
+/// The diagnosis of some sweeps, each hop's AS from `db`.
+fn diagnosis_of(records: &[TraceRecord], db: Option<&AsnDb>) -> Option<Diagnosis> {
+    let rows = rl_path::report::from_sweeps(records, &[]);
+    let inputs: Vec<HopInput> = rows
+        .iter()
+        .map(|r| {
+            let mut h = HopInput::from(r);
+            let main = r.responders.first().filter(|x| x.class.is_public());
+            if let (Some(db), Some(main)) = (db, main) {
+                if let Some(info) = db.lookup(main.addr) {
+                    h.asn = Some(info.asn);
+                    h.org = Some(std::sync::Arc::clone(&info.org));
+                }
+            }
+            h
+        })
+        .collect();
+    diagnose(&inputs, &Limits::default())
 }
 
 #[cfg(test)]
@@ -296,5 +349,49 @@ mod tests {
         }
         pw.save_dirty();
         assert_eq!(load_versions(dir.path(), 5).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_board_gets_the_diagnosis_of_the_last_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("asn.tsv");
+        std::fs::write(&file, "1.0.0.0\t1.255.255.255\t13335\tUS\tCLOUDFLARENET\n").unwrap();
+        let asn = AsnSource::new(file);
+        asn.refresh().unwrap();
+        let enricher = Arc::new(Enricher {
+            rdns: Rdns::new(Arc::new(|_| None)),
+            asn: Some(asn),
+        });
+        let board = Arc::new(PathBoard::default());
+        let w = Watch {
+            raw_series: 7,
+            vantage: "home".into(),
+            target: "one".into(),
+            family: "v4".into(),
+        };
+        let mut pw = PathWatch::new(
+            dir.path().to_path_buf(),
+            vec![w],
+            Some(enricher),
+            board.clone(),
+        );
+        let gw = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))];
+        // Every fifth destination reply is lost: 20 % from hop 2 on.
+        for i in 0..40 {
+            let mut r = rec(i, &gw);
+            if i % 5 == 0 {
+                r.hops[1] = TraceHop::Lost;
+            }
+            pw.sweep(7, &r);
+        }
+        let d = board.get(7).unwrap().diagnosis.expect("a diagnosis");
+        assert_eq!(d.first_bad_hop, Some(2));
+        assert_eq!(d.first_bad_asn, Some(13335));
+        // Ten minutes of clean sweeps later the loss has left the window.
+        for i in 40..(40 + 240 + 8) {
+            pw.sweep(7, &rec(i, &gw));
+        }
+        let d = board.get(7).unwrap().diagnosis.unwrap();
+        assert_eq!(d.first_bad_hop, None, "{}", d.summary);
     }
 }
