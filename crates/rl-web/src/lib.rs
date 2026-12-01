@@ -56,7 +56,7 @@ pub struct SeriesInfo {
     pub id: u64,
     pub key: SeriesKey,
     pub group: String,
-    /// `icmp`, `tcp`, `dns` or `http`.
+    /// `icmp`, `tcp`, `dns`, `http` or `udp`.
     pub probe: String,
     /// Host name, address, DNS server or URL host.
     pub host: String,
@@ -65,6 +65,9 @@ pub struct SeriesInfo {
     pub step_ms: u64,
     /// Samples per round.
     pub pings: u16,
+    /// A UDP reflector target's one-way delay series (§21.11 H6):
+    /// `#fwd`, then `#rev`. Empty for other targets.
+    pub one_way: Vec<SeriesInfo>,
 }
 
 /// The newest round of a series, kept in memory for `/metrics`.

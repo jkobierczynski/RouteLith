@@ -163,6 +163,27 @@ pub(crate) async fn serve(path: &Path, signal: impl std::future::Future<Output =
             dir.display()
         );
     }
+    // The reflector (§21.11 H5): bound before connecting, so a port in use
+    // stops start-up.
+    let (reflector_stop, reflector_stop_rx) = tokio::sync::watch::channel(false);
+    let reflector = match &cfg.reflector {
+        None => None,
+        Some(r) => match rl_probe::reflector::bind(r) {
+            Ok(socks) => Some(crate::reflect::spawn(
+                socks,
+                r.clone(),
+                Arc::default(),
+                reflector_stop_rx,
+                id.name.clone(),
+                // An agent has no event log: it says them.
+                |e| eprintln!("routelith agent: {}", e.message),
+            )),
+            Err(e) => {
+                eprintln!("routelith agent: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
     let capabilities = capabilities();
     eprintln!(
         "routelith agent: {} connecting to {}; can measure {}",
@@ -225,6 +246,10 @@ pub(crate) async fn serve(path: &Path, signal: impl std::future::Future<Output =
     }
     eprintln!("routelith agent: stopping");
     drop(health_stop);
+    let _ = reflector_stop.send(true);
+    if let Some(r) = reflector {
+        let _ = r.await;
+    }
     m.stop().await;
     let mut spool = outbox.lock();
     if let Err(e) = spool.sync() {
@@ -343,7 +368,10 @@ fn capabilities() -> Vec<String> {
         caps.push("icmp6".to_string());
     }
     let icmp = !caps.is_empty();
-    caps.extend(["tcp", "dns", "http"].map(String::from));
+    caps.extend(["tcp", "dns", "http", "udp"].map(String::from));
+    if cfg!(target_os = "linux") {
+        caps.push("udp-unreachable".to_string());
+    }
     if icmp {
         caps.push("trace".to_string());
         caps.push("trace_on_alert".to_string());
@@ -569,8 +597,10 @@ impl Measuring {
                 total_us: p.total,
                 cert_not_after_s: cert,
             });
+            let mut wire = rl_fed::assign::to_wire(0, c.series, &round, http);
+            wire.udp = crate::server::udp_of(&c).map(rl_fed::assign::udp_to_wire);
             // The spool gives it its seq.
-            outbox.push(rl_fed::assign::to_wire(0, c.series, &round, http))
+            outbox.push(wire)
         });
         Measuring {
             name: name.to_string(),

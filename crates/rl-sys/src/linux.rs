@@ -353,3 +353,148 @@ unsafe fn sockaddr_to_ip(storage: &libc::sockaddr_storage) -> Option<IpAddr> {
         _ => None,
     }
 }
+
+// ---------- UDP: received TOS and TTL, clock state (§21.11 H5, H6) ----------
+
+/// One datagram read by [`recv_tos`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpReceived {
+    pub len: usize,
+    pub from: SocketAddr,
+    /// The TOS (IPv4) or traffic class (IPv6) byte it arrived with, if
+    /// [`enable_recv_tos`] is on.
+    pub tos: Option<u8>,
+    /// Its TTL or hop limit on arrival, likewise.
+    pub ttl: Option<u8>,
+}
+
+fn setsockopt_int(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a live c_int and its exact size is passed as the option length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            ptr::from_ref(&on).cast(),
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Ask for each datagram's TOS and TTL (IPv4) or traffic class and hop
+/// limit (IPv6). On an IPv6 socket the IPv4 options are set too, for
+/// IPv4-mapped senders; an option the kernel refuses is skipped.
+pub fn enable_recv_tos(sock: &impl AsRawFd, v6: bool) -> io::Result<()> {
+    let fd = sock.as_raw_fd();
+    let v4 = setsockopt_int(fd, libc::SOL_IP, libc::IP_RECVTOS)
+        .and_then(|()| setsockopt_int(fd, libc::SOL_IP, libc::IP_RECVTTL));
+    if v6 {
+        setsockopt_int(fd, libc::SOL_IPV6, libc::IPV6_RECVTCLASS)?;
+        setsockopt_int(fd, libc::SOL_IPV6, libc::IPV6_RECVHOPLIMIT)?;
+        Ok(())
+    } else {
+        v4
+    }
+}
+
+/// Read one datagram with its TOS and TTL. Non-blocking: `WouldBlock`
+/// when nothing is queued.
+pub fn recv_tos(sock: &impl AsRawFd, buf: &mut [u8]) -> io::Result<UdpReceived> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut addr = MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut control = [0u64; 16];
+    // SAFETY: an all-zero `msghdr` is valid; the fields used are set below.
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_name = addr.as_mut_ptr().cast();
+    msg.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = mem::size_of_val(&control) as _;
+    // SAFETY: every pointer in `msg` refers to a live local buffer whose
+    // length is given alongside it, and all of them outlive the call.
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = usize::try_from(n).map_err(|_| io::Error::other("negative length"))?;
+    // SAFETY: recvmsg filled at most `msg_namelen` bytes of the
+    // zero-initialised storage, so it is fully initialised.
+    let storage = unsafe { addr.assume_init_ref() };
+    let port = match libc::c_int::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says it holds a sockaddr_in; read unaligned.
+            let sin: libc::sockaddr_in =
+                unsafe { ptr::read_unaligned(ptr::from_ref(storage).cast()) };
+            u16::from_be(sin.sin_port)
+        }
+        libc::AF_INET6 => {
+            // SAFETY: as above, for sockaddr_in6.
+            let sin6: libc::sockaddr_in6 =
+                unsafe { ptr::read_unaligned(ptr::from_ref(storage).cast()) };
+            u16::from_be(sin6.sin6_port)
+        }
+        _ => 0,
+    };
+    // SAFETY: as above.
+    let ip = unsafe { sockaddr_to_ip(storage) }
+        .ok_or_else(|| io::Error::other("datagram without a source address"))?;
+    let (mut tos, mut ttl) = (None, None);
+    // SAFETY: `msg` was filled by a successful recvmsg, so the CMSG_*
+    // helpers walk valid headers inside `control`; each value is read
+    // unaligned and only when its cmsg holds at least one byte of data.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let hdr = &*cmsg;
+            let data = libc::CMSG_DATA(cmsg);
+            let header = usize::try_from(data.offset_from(cmsg.cast::<u8>())).unwrap_or(usize::MAX);
+            let avail = (hdr.cmsg_len as usize).saturating_sub(header);
+            let int = || -> Option<u8> {
+                if avail >= mem::size_of::<libc::c_int>() {
+                    let v: libc::c_int = ptr::read_unaligned(data.cast());
+                    u8::try_from(v).ok()
+                } else if avail >= 1 {
+                    Some(*data)
+                } else {
+                    None
+                }
+            };
+            match (hdr.cmsg_level, hdr.cmsg_type) {
+                // IP_TOS comes as one byte, the rest as ints.
+                (libc::SOL_IP, libc::IP_TOS) if avail >= 1 => tos = Some(*data),
+                (libc::SOL_IP, libc::IP_TTL) => ttl = int(),
+                (libc::SOL_IPV6, libc::IPV6_TCLASS) => tos = int(),
+                (libc::SOL_IPV6, libc::IPV6_HOPLIMIT) => ttl = int(),
+                _ => {}
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok(UdpReceived {
+        len,
+        from: SocketAddr::new(ip, port),
+        tos,
+        ttl,
+    })
+}
+
+/// Whether the system clock is synchronised to a time source (NTP,
+/// chrony, systemd-timesyncd), as the kernel reports it.
+pub fn clock_synced() -> bool {
+    // SAFETY: an all-zero `timex` is valid, and with `modes` 0 the call
+    // only reads the kernel's state into it.
+    let mut tx: libc::timex = unsafe { mem::zeroed() };
+    // SAFETY: `tx` is a live, writable timex.
+    let state = unsafe { libc::adjtimex(&mut tx) };
+    state >= 0 && state != libc::TIME_ERROR && tx.status & libc::STA_UNSYNC == 0
+}

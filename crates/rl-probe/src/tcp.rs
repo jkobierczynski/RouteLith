@@ -94,6 +94,7 @@ impl TcpProbe {
                 payload_size: 0,
             },
             http: None,
+            udp: None,
         }
     }
 }

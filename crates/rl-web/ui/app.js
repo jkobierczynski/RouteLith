@@ -1186,7 +1186,25 @@
       const by = new Map(d.agents.map((a) => [a.name, a]));
       for (const g of graphs) g.setAgent(by.get(g.vantage), now);
     }
-    const graphs = list.map((s) => makeGraph(s, range, gen, hosts.get(s.vantage)));
+    // A UDP reflector target's one-way delays (§21.11 H6) follow its graph.
+    const oneWay = (s, id, way) =>
+      makeGraph(Object.assign({}, s, { id }), range, gen, { data: null }, {
+        title: way + " one-way delay, " + s.family + " from " + s.vantage,
+        // Voice quality needs the round trip.
+        oneWay: true,
+      });
+    const graphs = list.flatMap((s) => [
+      makeGraph(s, range, gen, hosts.get(s.vantage)),
+      ...(s.one_way ? [oneWay(s, s.one_way.fwd, "Forward"), oneWay(s, s.one_way.rev, "Return")] : []),
+    ]);
+    const clockNote = list.some((s) => s.one_way)
+      ? el(
+          "p",
+          { class: "note" },
+          "Forward is from " + (vantages.length > 1 ? "the vantage" : first.vantage) + " to the reflector, return is back. " +
+            "They are only as good as the two clocks: unless both are synchronised (NTP or PTP), a constant offset moves one up and the other down, and a negative delay shows as 0."
+        )
+      : null;
     // Links to the path view of each of this target's traces (§21.9 P14).
     const pathLinks = el("p", { class: "path-links", hidden: true });
     getJson("/api/v1/paths")
@@ -1226,6 +1244,7 @@
       el("div", { class: "controls" }, ranges, yToggle),
       lossLegend(),
       ...graphs.map((g) => g.root),
+      ...(clockNote ? [clockNote] : []),
       eventPanel,
       ...vantages.map((v) => hosts.get(v).panel)
     );
@@ -1839,7 +1858,7 @@
             : "every round";
       summary.textContent = pts.length
         ? "median " + fmtMs(med) + " · loss " + fmtPct(sent ? (sent - recv) / sent : 0) +
-          (mos !== null ? " · MOS " + mos.toFixed(2) : "") + " · " + rounds + " rounds · " + res
+          (mos !== null && !opts.oneWay ? " · MOS " + mos.toFixed(2) : "") + " · " + rounds + " rounds · " + res
         : "No data in this range yet.";
       canvas.dataset.points = String(pts.length);
       canvas.dataset.range = range;
@@ -2101,7 +2120,7 @@
       tip.replaceChildren(
         el("div", { text: fmtTime(p.t, true) + (p.n > 1 ? " (" + p.n + " rounds)" : "") }),
         el("div", { text: p.q.length ? "median " + fmtMs(medianOf(p.q)) + " · " + fmtMs(p.q[0]) + " – " + fmtMs(p.q[p.q.length - 1]) : "all lost" }),
-        el("div", { text: "loss " + fmtPct(loss) + " (" + p.recv + "/" + p.sent + ")" + (p.mos !== undefined ? " · MOS " + p.mos.toFixed(2) : "") }),
+        el("div", { text: "loss " + fmtPct(loss) + " (" + p.recv + "/" + p.sent + ")" + (p.mos !== undefined && !opts.oneWay ? " · MOS " + p.mos.toFixed(2) : "") }),
         ...healthLines
       );
       tip.hidden = false;

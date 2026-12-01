@@ -46,7 +46,7 @@ pub use health::{HealthLog, HealthSample, NicDelta, read_health};
 pub use index::SeriesKey;
 pub use reader::{GraphRounds, Reader, Resolution, VerifyReport};
 pub use rollup::{GRAPH_SAMPLES, QUANTILES, RollupPoint, Tier, quantiles};
-pub use round::{ErrorCounts, FLAG_CLOCK_STEP, StoredRound};
+pub use round::{ErrorCounts, FLAG_CLOCK_STEP, FLAG_UNSYNCED, StoredRound};
 pub use trace::{
     RTT_UNIT_US, TraceAppended, TraceHop, TraceLog, TraceRecord, TraceStats, pin_trace, read_trace,
     trace_dir,

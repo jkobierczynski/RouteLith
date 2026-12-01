@@ -14,7 +14,8 @@ pub mod stats;
 pub mod timing;
 
 pub use round::{
-    HttpRound, PhaseTimings, ProbeMeta, ResolvedTarget, RoundPlan, RoundResult, Sample, SampleError,
+    HttpRound, PhaseTimings, ProbeMeta, ResolvedTarget, RoundPlan, RoundResult, Sample,
+    SampleError, UdpRound,
 };
 pub use stats::RoundStats;
 pub use timing::{TimingBackend, TimingSource};

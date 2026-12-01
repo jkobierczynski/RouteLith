@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Accuracy lab for `routelith check icmp` and `check tcp` (architecture doc
+# Accuracy lab for `routelith check icmp`, `check tcp` and `check udp` (architecture doc
 # §17, §21.2 and §21.4).
 #
 # Builds two network namespaces joined by a veth pair, then uses tc netem on
@@ -10,6 +10,12 @@
 #   - tcp:   connect-time median within ±0.2 ms of the ICMP median under the
 #            same netem delay, over 500 samples (needs python3 for the
 #            listener; TCP_TOL_MS overrides the tolerance)
+#   - udp:   against `routelith reflect` in B under the same delay, the
+#            round-trip median within ±0.5 ms of ICMP's (user-space timing), the return
+#            one-way median within ±0.5 ms of the delay and the forward
+#            one below 0.5 ms (both namespaces share one clock), and the
+#            DSCP check: EF arrives as EF, then as BE once an iptables
+#            rule in A rewrites it (skipped without iptables' DSCP target)
 #
 # If iputils ping is installed, the delay step also runs ping concurrently
 # with Routelith and checks that Routelith's median is no later than ping's
@@ -32,6 +38,7 @@ DELAY_TOL_MS=${DELAY_TOL_MS:-0.1}
 LOSS_PCT=5
 LOSS_TOL_PCT=1.5
 TCP_PORT=7777
+UDP_PORT=8620
 TCP_TOL_MS=${TCP_TOL_MS:-0.2}
 for tol in "$DELAY_TOL_MS" "$TCP_TOL_MS"; do
     if ! [[ $tol =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
@@ -43,6 +50,7 @@ done
 cleanup() {
     if [[ -n ${ping_pid:-} ]]; then kill "$ping_pid" 2>/dev/null || true; fi
     if [[ -n ${srv_pid:-} ]]; then kill "$srv_pid" 2>/dev/null || true; fi
+    if [[ -n ${refl_pid:-} ]]; then kill "$refl_pid" 2>/dev/null || true; fi
     if [[ -n ${ping_out:-} ]]; then rm -f "$ping_out"; fi
     ip netns del "$A" 2>/dev/null || true
     ip netns del "$B" 2>/dev/null || true
@@ -205,6 +213,54 @@ while True:
 else
     echo "SKIP  tcp: python3 is not installed (needed for the listener)"
 fi
+
+echo "== udp to a TWAMP-Light reflector under the same ${DELAY_MS}ms delay, 500 samples"
+ip netns exec "$B" "$BIN" reflect -l "$ADDR_B:$UDP_PORT" --max-pps 100000 --per-source-pps 100000 &
+refl_pid=$!
+sleep 0.5
+icmp_out=$(mktemp)
+measure -c 500 -i 5ms >"$icmp_out" 2>&1 &
+icmp_pid=$!
+out=$(ip netns exec "$A" "$BIN" check udp "$ADDR_B" -p "$UDP_PORT" --dscp ef -q -W 1s -c 500 -i 5ms) || true
+wait "$icmp_pid" || true
+echo "$out"
+udp=$(median_ms <<<"$out")
+udp_ref=$(median_ms <"$icmp_out")
+rm -f "$icmp_out"
+# one-way min/median/max = fwd a/b/c rev d/e/f ms (...)
+oneway() { awk -v w="$1" '/^one-way / { for (i = 1; i <= NF; i++) if ($i == w) { split($(i + 1), v, "/"); print v[2] } }'; }
+fwd=$(oneway fwd <<<"$out")
+rev=$(oneway rev <<<"$out")
+if ! [[ $udp =~ ^[0-9]+(\.[0-9]+)?$ && $udp_ref =~ ^[0-9]+(\.[0-9]+)?$ && $fwd =~ ^-?[0-9]+(\.[0-9]+)?$ && $rev =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "FAIL  udp measurement produced no medians (rtt '${udp}', icmp '${udp_ref}', fwd '${fwd}', rev '${rev}')"
+    failures=$((failures + 1))
+else
+    check udp "$udp" "$udp_ref" 0.5
+    check udprev "$rev" "$DELAY_MS" 0.5
+    check udpfwd "$fwd" 0 0.5
+fi
+if grep -q "^dscp ef (46) sent, arrived unchanged as ef (46)" <<<"$out"; then
+    echo "PASS  dscp   EF arrives as EF"
+else
+    echo "FAIL  dscp   EF should arrive unchanged"
+    failures=$((failures + 1))
+fi
+if command -v iptables >/dev/null &&
+    ip netns exec "$A" iptables -t mangle -A POSTROUTING -p udp --dport "$UDP_PORT" -j DSCP --set-dscp 0 2>/dev/null; then
+    out=$(ip netns exec "$A" "$BIN" check udp "$ADDR_B" -p "$UDP_PORT" --dscp ef -q -W 1s -c 20 -i 5ms) || true
+    if grep -q "^dscp ef (46) sent, REWRITTEN on the way to be (0)" <<<"$out"; then
+        echo "PASS  remark EF rewritten to BE is seen"
+    else
+        echo "$out"
+        echo "FAIL  remark EF rewritten to BE should be seen"
+        failures=$((failures + 1))
+    fi
+    ip netns exec "$A" iptables -t mangle -F POSTROUTING
+else
+    echo "SKIP  remark: no iptables DSCP target"
+fi
+kill "$refl_pid" 2>/dev/null || true
+refl_pid=
 
 echo "== netem loss ${LOSS_PCT}% on B's egress, 2000 samples"
 ip netns exec "$B" tc qdisc replace dev veth-b root netem loss "${LOSS_PCT}%"

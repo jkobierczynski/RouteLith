@@ -51,6 +51,15 @@ struct SeriesJson<'a> {
     url: Option<&'a str>,
     step_s: u64,
     pings: u16,
+    /// A UDP reflector target's one-way delay series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    one_way: Option<OneWayJson>,
+}
+
+#[derive(Serialize)]
+struct OneWayJson {
+    fwd: u64,
+    rev: u64,
 }
 
 pub(crate) async fn series(State(s): State<Arc<AppState>>) -> Response {
@@ -68,6 +77,13 @@ pub(crate) async fn series(State(s): State<Arc<AppState>>) -> Response {
             url: i.url.as_deref(),
             step_s: i.step_ms / 1000,
             pings: i.pings,
+            one_way: match &i.one_way[..] {
+                [f, r] => Some(OneWayJson {
+                    fwd: f.id,
+                    rev: r.id,
+                }),
+                _ => None,
+            },
         })
         .collect();
     Json(serde_json::json!({ "series": list })).into_response()
@@ -201,9 +217,11 @@ pub(crate) fn now_ms() -> i64 {
 
 #[allow(clippy::result_large_err)]
 fn find(s: &AppState, id: u64) -> Result<&crate::SeriesInfo, Response> {
-    // Hop series have a timeline too, though `/series` leaves them out.
+    // Hop and one-way series have a timeline too, though `/series` only
+    // names them under their target.
     s.series
         .iter()
+        .chain(s.series.iter().flat_map(|i| &i.one_way))
         .chain(s.traces.iter().flat_map(|t| &t.hops))
         .find(|i| i.id == id)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, format!("no series {id}")))
