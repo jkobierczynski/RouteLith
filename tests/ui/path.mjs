@@ -3,9 +3,10 @@
 // path versions stored for it beforehand. In Chromium the target view
 // links to the path view, which shows the hop table, the destination's
 // timeline with the route change marked, the versions with what changed,
-// the diagnosis banner and labels, a hop's own timeline on click, and a focus window dragged on the graph
-// that ends up in the address and can be undone; with no script errors or
-// CSP violations.
+// the diagnosis banner and labels, the evidence report (HTML, anonymised,
+// PDF), a hop's own timeline on click, and a focus window dragged on the
+// graph that ends up in the address and can be undone; with no script
+// errors or CSP violations.
 //
 //   node tests/ui/path.mjs target/debug/routelith [screenshot-dir]
 //
@@ -168,6 +169,36 @@ try {
   check(/hop 1: 10\.0\.0\.1 → 127\.0\.0\.1; hop 2: 127\.0\.0\.1 → none/.test(vs[0]), "version 2 says what changed (" + vs[0] + ")");
   if (shots) await page.screenshot({ path: join(shots, "path.png"), fullPage: true });
 
+  // The evidence report of the shown range (§21.11 H4): HTML that loads
+  // nothing and runs nothing, and a PDF; anonymised hides 10.0.0.1.
+  const evLinks = await page.$$eval(".evidence-links a", (l) => l.map((a) => a.href));
+  check(evLinks.length === 4 && evLinks.every((h) => h.includes("range=3h")), "evidence links for the last 3h (" + evLinks.length + ")");
+  const report = await browser.newPage({ viewport: { width: 1000, height: 900 } });
+  const reportProblems = [];
+  report.on("console", (m) => {
+    if (m.type() === "error") reportProblems.push(m.text());
+  });
+  report.on("request", (r) => {
+    if (!r.url().startsWith(base + "/api/v1/reports/evidence/")) reportProblems.push("fetched " + r.url());
+  });
+  await report.goto(evLinks[0]);
+  const evText = await report.textContent("body");
+  check(/Path evidence: loop/.test(evText) && /127\.0\.0\.1/.test(evText), "the HTML report names the target and hop");
+  check(/10\.0\.0\.1/.test(evText), "and lists the older route through 10.0.0.1");
+  check((await report.$$("svg")).length >= 1, "with the destination's timeline");
+  if (shots) await report.screenshot({ path: join(shots, "evidence.png"), fullPage: true });
+  await report.goto(evLinks[2]);
+  const anonText = await report.textContent("body");
+  check(!/10\.0\.0\.1/.test(anonText) && /private hop 1/.test(anonText), "anonymised, 10.0.0.1 is a private hop");
+  check(reportProblems.length === 0, "the report loads nothing else and logs no errors" + (reportProblems.length ? ": " + reportProblems.join(" | ") : ""));
+  await report.close();
+  const pdf = await page.request.get(evLinks[1]);
+  const pdfBody = await pdf.body();
+  check(
+    pdf.status() === 200 && pdf.headers()["content-type"] === "application/pdf" && pdfBody.subarray(0, 5).toString() === "%PDF-",
+    "the PDF link gives a PDF (" + pdf.status() + ", " + pdfBody.length + " bytes)"
+  );
+
   // A click on the hop adds its timeline, and the address keeps it.
   await page.click("table.hops tbody tr[data-ttl='1']");
   await page.waitForFunction(() => Number(document.querySelector(".hop-graphs .graph[data-ttl='1'] canvas")?.dataset.points) > 0);
@@ -188,6 +219,7 @@ try {
   check(!/the last 10 minutes/.test(await page.textContent(".hops-head span")), "the table is for the dragged window");
   await page.waitForSelector("table.hops tbody tr");
   check(true, "the table has the window's hops");
+  check((await page.getAttribute(".evidence-links a", "href")).includes("from="), "the evidence links follow the window");
   if (shots) await page.screenshot({ path: join(shots, "path-focus.png"), fullPage: true });
 
   // A reload keeps the window and the hop; "back" ends the window.

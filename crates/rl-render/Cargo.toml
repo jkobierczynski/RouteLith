@@ -18,6 +18,8 @@ default = ["png"]
 png = ["dep:resvg"]
 
 [dependencies]
+# Compressed streams of the report PDFs (§21.11 H4).
+flate2.workspace = true
 # 0.45 is the newest that builds on the 1.85 MSRV.
 resvg = { version = "0.50.0", default-features = false, features = ["text"], optional = true }
 

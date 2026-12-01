@@ -138,11 +138,10 @@ SLA reports check targets against `[[sla]]` tables (some `targets` or
 `groups`, or every target): `availability = "99.9%"` (the share of rounds
 that got at least one reply), `loss = "1%"` and `latency = "20ms"` at
 `percentile = 95`. A month's report (UTC) comes from the hourly tier, kept
-400 days, as a print-ready HTML page (print it to PDF from the browser) or
-CSV: `routelith ctl report sla -c routelith.toml --month 2026-11
---format html|csv -o report.html`, or `GET
-/api/v1/reports/sla?month=2026-11&format=csv`; the overview links last
-month's and this month's. Each target also shows how much of the month was
+400 days, as a print-ready HTML page, a PDF or CSV: `routelith ctl report
+sla -c routelith.toml --month 2026-11 --format html|pdf|csv -o
+report.html`, or `GET /api/v1/reports/sla?month=2026-11&format=pdf`; the
+overview links last month's and this month's. Each target also shows how much of the month was
 measured, and time the server was not measuring counts neither for nor
 against it. Hours stored by a version before this one did not count rounds
 without a reply; they are counted from the raw rounds while those are kept
@@ -253,6 +252,28 @@ last hop. It is a hint: the numbers stay next to it. An alert raised on a
 traced target adds the diagnosis of the last ten minutes to its message
 (`; path: First bad hop: hop 7, AS64501 ...`) when it names a bad or
 rate-limited hop.
+
+For a ticket with your ISP, the evidence report puts one window of a
+trace in a single file: the hop table with names and AS numbers, the
+diagnosis and its reasoning, the timelines of the destination and of the
+first bad hop and the hop before it, the AS path, every route change with
+what changed, and the alerts of the target. It comes as self-contained
+HTML (graphs inline, nothing fetched) or as a PDF, from the path view's
+"Evidence report" links (the shown range, or the window dragged on a
+graph), `GET /api/v1/reports/evidence/<target>?range=3h&format=pdf`
+(or `from`/`to` in Unix milliseconds; the last hour by default) or
+
+```sh
+routelith ctl report evidence -c routelith.toml --target uplink \
+    --from 2026-11-29T14:00:00Z --to 2026-11-29T16:00:00Z --format pdf -o uplink.pdf
+```
+
+(`--last 3h` instead of `--from`; `--vantage` and `--family` as for
+`ctl report path`). `anonymise=true` (`--anonymise`) shows private, CGNAT
+and link-local hops as "private hop 3", in every table, graph title and
+event, so the report can leave the company without your internal
+addressing. The PDF is written by Routelith itself (A4, standard fonts,
+graphs as images): no browser or PDF tool is needed.
 
 `/metrics` has `routelith_path_hops`, `routelith_path_changes_total`,
 `routelith_path_first_loss_hop` (the lowest hop from which loss reaches the

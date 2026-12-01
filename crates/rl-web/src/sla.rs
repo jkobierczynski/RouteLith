@@ -1,6 +1,6 @@
 //! SLA reports (doc §21.5 F13): for one calendar month (UTC), each
 //! target's availability, loss and latency against its `[[sla]]` tables,
-//! as print-ready HTML (the browser prints it to PDF) and as CSV.
+//! as print-ready HTML, as PDF (from [`rl_render::pdf`]) and as CSV.
 //!
 //! The numbers come from the hourly tier, which is kept for 400 days:
 //!
@@ -613,6 +613,162 @@ pub fn html(r: &Report) -> String {
     o
 }
 
+/// The report as a PDF (A4), from the built-in writer.
+pub fn pdf(r: &Report) -> Vec<u8> {
+    use rl_render::pdf::{Flow, Font, Rgb};
+    const MET: Rgb = Rgb(0x16, 0x79, 0x4a);
+    const MISSED: Rgb = Rgb(0xb4, 0x23, 0x18);
+    let title = format!("SLA report, {}", r.month.title());
+    let mut f = Flow::new(format!("Routelith · {title}"));
+    f.text(&title, 18.0, Font::Bold, Rgb::BLACK);
+    f.gap(2.0);
+    let until = if r.partial() {
+        format!(
+            "{} to {} UTC (the month is not over)",
+            rl_core::silence::format_time(r.month.start_ms()).trim_end_matches(" UTC"),
+            rl_core::silence::format_time(r.until_ms).trim_end_matches(" UTC")
+        )
+    } else {
+        format!("{} UTC, the whole month", r.month)
+    };
+    f.text(
+        &format!(
+            "Measured from vantage {} · {until} · generated {}",
+            r.vantage,
+            rl_core::silence::format_time(r.generated_ms)
+        ),
+        9.0,
+        Font::Regular,
+        Rgb::GREY,
+    );
+    let all: Vec<(&Section, &Row)> = r
+        .sections
+        .iter()
+        .flat_map(|s| s.rows.iter().map(move |row| (s, row)))
+        .collect();
+    let count = |v: Verdict| all.iter().filter(|(s, row)| s.overall(row) == v).count();
+    f.gap(6.0);
+    f.text(
+        &format!(
+            "{} SLA{} · {} targets met · {} missed · {} without data",
+            r.sections.len(),
+            if r.sections.len() == 1 { "" } else { "s" },
+            count(Verdict::Met),
+            count(Verdict::Missed),
+            count(Verdict::NoData)
+        ),
+        11.0,
+        Font::Bold,
+        Rgb::BLACK,
+    );
+    if r.sections.is_empty() {
+        f.text(
+            "No [[sla]] tables are configured.",
+            9.0,
+            Font::Regular,
+            Rgb::BLACK,
+        );
+    }
+    let shade = |v: Option<Verdict>| match v {
+        Some(Verdict::Met) => MET,
+        Some(Verdict::Missed) => MISSED,
+        _ => Rgb::BLACK,
+    };
+    for s in &r.sections {
+        f.heading(&s.sla.name);
+        f.text(
+            &format!("{} · {}", scope(&s.sla), goals(&s.sla)),
+            8.5,
+            Font::Regular,
+            Rgb::GREY,
+        );
+        f.gap(4.0);
+        if s.rows.is_empty() {
+            f.text(
+                "No targets measured from this vantage.",
+                9.0,
+                Font::Regular,
+                Rgb::BLACK,
+            );
+            continue;
+        }
+        let mut rows = Vec::new();
+        let mut colors = Vec::new();
+        for row in &s.rows {
+            let overall = s.overall(row);
+            let without = if row.estimated_hours > 0 {
+                format!(
+                    "{} ({} h estimated)",
+                    span(row.downtime_ms()),
+                    row.estimated_hours
+                )
+            } else {
+                span(row.downtime_ms())
+            };
+            rows.push(vec![
+                format!("{} {}", row.target, row.family),
+                row.group.clone(),
+                pct(row.coverage(), 1),
+                pct(row.availability(), 3),
+                without,
+                pct(row.loss(), 2),
+                ms(row.latency_us),
+                ms(row.median_us),
+                match overall {
+                    Verdict::Met => "met",
+                    Verdict::Missed => "MISSED",
+                    Verdict::NoData => "no data",
+                }
+                .to_string(),
+            ]);
+            colors.push([
+                shade(s.availability(row)),
+                shade(s.loss(row)),
+                shade(s.latency(row)),
+                shade(Some(overall)),
+            ]);
+        }
+        let p = format!("p{}", s.sla.percentile);
+        f.table_with(
+            &[110.0, 55.0, 48.0, 62.0, 62.0, 45.0, 45.0, 45.0, 43.0],
+            &[
+                "Target",
+                "Group",
+                "Measured",
+                "Availability",
+                "Without reply",
+                "Loss",
+                &p,
+                "Median",
+                "Result",
+            ],
+            &rows,
+            7.5,
+            |r, c| match c {
+                3 => colors[r][0],
+                5 => colors[r][1],
+                6 => colors[r][2],
+                8 => colors[r][3],
+                _ => Rgb::BLACK,
+            },
+        );
+    }
+    f.gap(12.0);
+    for line in [
+        "How the numbers are made:",
+        "Measured: rounds measured over the rounds the target's step gives in the period; time \
+         the server was not measuring counts neither for nor against a target.",
+        "Availability: measured rounds that got at least one reply. Without reply: those that \
+         got none, times the step.",
+        "Loss: lost pings over sent pings. Latency: percentiles of every reply in the period, \
+         from hourly quantiles.",
+        "Months and times are UTC. Generated by Routelith.",
+    ] {
+        f.text(line, 7.5, Font::Regular, Rgb::GREY);
+    }
+    f.finish(&title, r.generated_ms)
+}
+
 fn csv_field(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -685,7 +841,7 @@ pub(crate) struct ReportQuery {
     format: Option<String>,
 }
 
-/// `GET /api/v1/reports/sla?month=2026-11&format=html|csv`: last month
+/// `GET /api/v1/reports/sla?month=2026-11&format=html|pdf|csv`: last month
 /// unless given.
 pub(crate) async fn handler(
     axum::extract::State(s): axum::extract::State<std::sync::Arc<crate::AppState>>,
@@ -696,7 +852,7 @@ pub(crate) async fn handler(
     let Ok(axum::extract::Query(q)) = q else {
         return crate::error(
             StatusCode::BAD_REQUEST,
-            "use ?month=2026-11&format=html or csv",
+            "use ?month=2026-11&format=html, pdf or csv",
         );
     };
     let now = crate::api::now_ms();
@@ -707,10 +863,10 @@ pub(crate) async fn handler(
             None => return crate::error(StatusCode::BAD_REQUEST, "month: write it as 2026-11"),
         },
     };
-    let csv_wanted = match q.format.as_deref() {
-        None | Some("html") => false,
-        Some("csv") => true,
-        Some(_) => return crate::error(StatusCode::BAD_REQUEST, "format: html or csv"),
+    let format = match q.format.as_deref() {
+        None | Some("html") => "html",
+        Some(f @ ("csv" | "pdf")) => f,
+        Some(_) => return crate::error(StatusCode::BAD_REQUEST, "format: html, pdf or csv"),
     };
     if s.slas.is_empty() {
         return crate::error(StatusCode::NOT_FOUND, "no [[sla]] tables are configured");
@@ -745,7 +901,25 @@ pub(crate) async fn handler(
         Ok(Err(e)) => return crate::error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => return crate::error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    if csv_wanted {
+    if format == "pdf" {
+        let body = match tokio::task::spawn_blocking(move || pdf(&r)).await {
+            Ok(b) => b,
+            Err(e) => return crate::error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        return (
+            [
+                (header::CONTENT_TYPE, "application/pdf".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"routelith-sla-{month}.pdf\""),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            body,
+        )
+            .into_response();
+    }
+    if format == "csv" {
         (
             [
                 (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),

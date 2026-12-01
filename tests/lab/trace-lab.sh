@@ -21,7 +21,8 @@
 # Each of these traces is diagnosed (§21.11 H2): the rate-limited hop is
 # `rate_limited` with no bad hop, the lossy link names hop 4 as `origin`, a
 # constant 20 ms step at hop 3 is `distance` and a variable one there is
-# `congestion`, the first bad hop.
+# `congestion`, the first bad hop. `ctl report evidence` writes the hour as
+# HTML and PDF (§21.11 H4).
 # The fake path's random loss is seeded, so a run is repeatable.
 #
 # Works where veth and netem are missing (the cloud sandbox), as long as
@@ -467,8 +468,14 @@ if [h["ttl"] for h in hops] != [1, 2, 3, 4, 5]:
 want = [0, 0, 30, 0, 0]
 for h in hops[:5]:
     w = want[h["ttl"] - 1]
-    if abs(h["loss_pct"] - w) > 5:
-        fail.append(f"hop {h['ttl']}: loss {h['loss_pct']:.1f} %, want {w} % +- 5")
+    # The seed does not fix the draws here: five targets and the agent
+    # share pathsim's generator in whatever order their probes come. Allow
+    # four standard deviations of the binomial (at least 5 points): 30 %
+    # of ~280 probes is +- 2.7 points per deviation.
+    n = max(h["sent"], 1)
+    tol = max(5.0, 400 * ((w / 100) * (1 - w / 100) / n) ** 0.5)
+    if abs(h["loss_pct"] - w) > tol:
+        fail.append(f"hop {h['ttl']}: loss {h['loss_pct']:.1f} %, want {w} % +- {tol:.1f}")
     addrs = sorted(x["addr"] for x in h["responders"])
     t = h["ttl"]
     # Hop 2 is load-balanced; hops 3 and 4 switched routers.
@@ -486,6 +493,31 @@ if fail:
     print("FAIL server trace: " + "; ".join(fail))
     sys.exit(1)
 print(f"PASS server trace ({r['sweeps']} sweeps, {r['rounds']} hop rounds)")
+EOF
+
+# The evidence report of the same hour (§21.11 H4), as HTML and PDF.
+mkdir -p "$OUT/reports" && chown 65534:65534 "$OUT/reports"
+setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
+    "$BIN" ctl report evidence -c "$OUT/server.toml" --target dest --last 1h -o "$OUT/reports/evidence.html" || status=1
+setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=-all \
+    "$BIN" ctl report evidence -c "$OUT/server.toml" --target dest --last 1h --format pdf -o "$OUT/reports/evidence.pdf" || status=1
+python3 - "$OUT/reports/evidence.html" "$OUT/reports/evidence.pdf" <<'EOF' || status=1
+import sys
+html = open(sys.argv[1], encoding="utf-8").read()
+pdf = open(sys.argv[2], "rb").read()
+fail = []
+for want in ["Path evidence: dest", "192.0.2.3", "198.51.100.10", "Route changes", "<svg"]:
+    if want not in html:
+        fail.append(f"{want!r} not in the HTML report")
+for bad in ["<script", "src=\"http", "<link"]:
+    if bad in html:
+        fail.append(f"{bad!r} in the HTML report")
+if not (pdf.startswith(b"%PDF-1.") and pdf.rstrip().endswith(b"%%EOF")):
+    fail.append(f"the PDF is not one ({len(pdf)} bytes)")
+if fail:
+    print("FAIL evidence report: " + "; ".join(fail))
+    sys.exit(1)
+print(f"PASS evidence report (HTML {len(html)} bytes, PDF {len(pdf)} bytes)")
 EOF
 
 exit $status

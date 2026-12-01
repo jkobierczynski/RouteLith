@@ -3,17 +3,15 @@
 //! with address classes and, given `asn_db`, AS numbers (P9). The server
 //! may run.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Args;
-use rl_core::addr::classify;
-use rl_core::config;
-use rl_path::enrich::{AsnDb, HopInfo};
+use rl_core::config::{self, Config};
+use rl_path::enrich::AsnDb;
 use rl_path::report::{PathReport, ResponderRow, Source};
 use rl_store::Reader;
 use serde::Serialize;
@@ -81,82 +79,20 @@ fn report(args: &PathArgs, now: i64) -> Result<String, (u8, String)> {
     let dir = &cfg.server.data_dir;
     let reader = Reader::open(dir).map_err(|e| (2, format!("{}: {e}", dir.display())))?;
     let vantage = args.vantage.as_ref().unwrap_or(&cfg.server.vantage);
-    let raw_name = format!("{}#", args.target);
-    // Families with raw sweeps of this target.
-    let families: Vec<&str> = reader
-        .find(&raw_name)
-        .into_iter()
-        .filter(|(k, _)| &k.vantage == vantage)
-        .map(|(k, _)| k.family.as_str())
-        .collect();
-    let family = match (&args.family, families.as_slice()) {
-        (Some(f), _) => f.clone(),
-        (None, [only]) => (*only).to_string(),
-        (None, _) => "v4".to_string(),
-    };
-    let Some(raw_id) = reader
-        .find(&raw_name)
-        .into_iter()
-        .find(|(k, _)| &k.vantage == vantage && k.family == family)
-        .map(|(_, id)| id)
-    else {
-        return Err((
-            1,
-            format!(
-                "no trace of {:?} ({family}) from vantage {vantage:?} in the store",
-                args.target
-            ),
-        ));
-    };
+    let found = locate(&reader, &args.target, vantage, args.family.as_deref())?;
     let to_ms = now;
     let from_ms = now - i64::try_from(args.last.as_millis()).unwrap_or(i64::MAX);
-    let mut hop_ids: BTreeMap<u8, u64> = BTreeMap::new();
-    for (k, id) in reader.series() {
-        if &k.vantage != vantage || k.family != family {
-            continue;
-        }
-        if let Some(ttl) = k
-            .target
-            .strip_prefix(&raw_name)
-            .and_then(|t| t.parse::<u8>().ok())
-        {
-            hop_ids.insert(ttl, *id);
-        }
-    }
-    // TTL 1 up, as long as there is a series for each.
-    let hop_ids: Vec<u64> = (1..=u8::MAX)
-        .map_while(|t| hop_ids.get(&t).copied())
-        .collect();
-    let mut path = rl_path::report::read(&reader, dir, raw_id, &hop_ids, from_ms, to_ms)
-        .map_err(|e| (2, format!("reading the trace: {e}")))?;
-    // AS numbers from `asn_db`; names need the server's lookups.
-    if let Some(file) = &cfg.server.asn_db {
-        match AsnDb::load(file) {
-            Ok(db) => {
-                let info: HashMap<IpAddr, HopInfo> = path
-                    .addrs()
-                    .into_iter()
-                    .map(|a| {
-                        let class = classify(a);
-                        let asn = db.lookup(a).filter(|_| class.is_public());
-                        let info = HopInfo {
-                            rdns: None,
-                            asn: asn.map(|i| i.asn),
-                            org: asn.map(|i| i.org.clone()),
-                            country: asn.map(|i| i.country.clone()),
-                            class,
-                        };
-                        (a, info)
-                    })
-                    .collect();
-                path.enrich(&info);
-            }
-            Err(e) => eprintln!(
-                "routelith ctl report path: warning: asn_db {}: {e}",
-                file.display()
-            ),
-        }
-    }
+    let mut path = rl_path::report::read(
+        &reader,
+        dir,
+        found.raw_series,
+        &found.hop_series,
+        from_ms,
+        to_ms,
+    )
+    .map_err(|e| (2, format!("reading the trace: {e}")))?;
+    enrich(&mut path, &cfg, "routelith ctl report path");
+    let family = found.family;
     let r = Report {
         target: args.target.clone(),
         vantage: vantage.clone(),
@@ -169,6 +105,85 @@ fn report(args: &PathArgs, now: i64) -> Result<String, (u8, String)> {
         Ok(s)
     } else {
         Ok(render(&r, args.last))
+    }
+}
+
+/// A trace in the store.
+pub(crate) struct Found {
+    pub(crate) family: String,
+    pub(crate) raw_series: u64,
+    /// TTL 1 first, as long as there is a series for each.
+    pub(crate) hop_series: Vec<u64>,
+}
+
+/// The stored trace of `target` from `vantage` and `family` (default the
+/// only one, else v4). Errors are exit code and message.
+pub(crate) fn locate(
+    reader: &Reader,
+    target: &str,
+    vantage: &str,
+    family: Option<&str>,
+) -> Result<Found, (u8, String)> {
+    let raw_name = format!("{target}#");
+    // Families with raw sweeps of this target.
+    let families: Vec<&str> = reader
+        .find(&raw_name)
+        .into_iter()
+        .filter(|(k, _)| k.vantage == vantage)
+        .map(|(k, _)| k.family.as_str())
+        .collect();
+    let family = match (family, families.as_slice()) {
+        (Some(f), _) => f.to_string(),
+        (None, [only]) => (*only).to_string(),
+        (None, _) => "v4".to_string(),
+    };
+    let Some(raw_id) = reader
+        .find(&raw_name)
+        .into_iter()
+        .find(|(k, _)| k.vantage == vantage && k.family == family)
+        .map(|(_, id)| id)
+    else {
+        return Err((
+            1,
+            format!("no trace of {target:?} ({family}) from vantage {vantage:?} in the store"),
+        ));
+    };
+    let mut hop_ids: BTreeMap<u8, u64> = BTreeMap::new();
+    for (k, id) in reader.series() {
+        if k.vantage != vantage || k.family != family {
+            continue;
+        }
+        if let Some(ttl) = k
+            .target
+            .strip_prefix(&raw_name)
+            .and_then(|t| t.parse::<u8>().ok())
+        {
+            hop_ids.insert(ttl, *id);
+        }
+    }
+    let hop_series = (1..=u8::MAX)
+        .map_while(|t| hop_ids.get(&t).copied())
+        .collect();
+    Ok(Found {
+        family,
+        raw_series: raw_id,
+        hop_series,
+    })
+}
+
+/// AS numbers from the config's `asn_db`; names need the server's
+/// lookups. Returns the database for AS paths.
+pub(crate) fn enrich(path: &mut PathReport, cfg: &Config, who: &str) -> Option<AsnDb> {
+    let file = cfg.server.asn_db.as_ref()?;
+    match AsnDb::load(file) {
+        Ok(db) => {
+            rl_web::evidence::enrich_from_db(path, &db);
+            Some(db)
+        }
+        Err(e) => {
+            eprintln!("{who}: warning: asn_db {}: {e}", file.display());
+            None
+        }
     }
 }
 

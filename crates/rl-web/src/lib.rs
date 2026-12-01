@@ -14,6 +14,7 @@ mod alerts;
 mod api;
 pub mod auth;
 pub mod captures;
+pub mod evidence;
 mod host;
 pub mod incidents;
 mod metrics;
@@ -236,6 +237,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/alerts", get(alerts::alerts))
         .route("/api/v1/events", get(alerts::events))
         .route("/api/v1/reports/sla", get(sla::handler))
+        .route("/api/v1/reports/evidence/{target}", get(evidence::handler))
         .route("/api/v1/reports/incidents", get(incidents::handler))
         .route("/api/v1/silences", post(silences::create))
         .route("/api/v1/silences/{name}", delete(silences::end_now))
