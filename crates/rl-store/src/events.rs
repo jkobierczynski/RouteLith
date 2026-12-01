@@ -66,6 +66,17 @@ pub enum EventKind {
     SharedHop,
     /// That hop no longer explains them; `since` is when it was raised.
     SharedHopCleared,
+    /// A UDP reflector target's test packets arrived with another DSCP
+    /// than they were sent with (§21.11 H6): `from` is the DSCP sent, `to`
+    /// the one seen.
+    DscpRemarked,
+    /// They arrive with the DSCP sent again; `since` is when it changed.
+    DscpRestored,
+    /// The reflector dropped test packets over `max_pps` or
+    /// `per_source_pps`; `value` is how many in the last minute.
+    ReflectorOverloaded,
+    /// A minute without such drops; `since` is when they started.
+    ReflectorOk,
     /// A kind written by a newer version.
     #[serde(other)]
     Unknown,
@@ -93,6 +104,10 @@ impl EventKind {
             EventKind::TraceSkipped => "trace_skipped",
             EventKind::SharedHop => "shared_hop",
             EventKind::SharedHopCleared => "shared_hop_cleared",
+            EventKind::DscpRemarked => "dscp_remarked",
+            EventKind::DscpRestored => "dscp_restored",
+            EventKind::ReflectorOverloaded => "reflector_overloaded",
+            EventKind::ReflectorOk => "reflector_ok",
             EventKind::Unknown => "unknown",
         }
     }

@@ -168,6 +168,8 @@ message Round {
   // fields stay empty. It takes a seq and goes through the spool like a
   // round.
   TraceSweep sweep = 14;
+  // UDP reflector targets: the one-way delays and the DSCP seen (§21.11 H6).
+  UdpSummary udp = 15;
 }
 
 // One sweep: the answer at each TTL, TTL 1 first.
@@ -201,6 +203,18 @@ message HttpSummary {
   optional uint32 ttfb_us = 3;
   optional uint32 total_us = 4;
   optional int64 cert_not_after_s = 5;
+}
+
+// A UDP reflector round's one-way delays in microseconds, in reply order.
+// They can be negative when the two clocks disagree.
+message UdpSummary {
+  repeated sint64 fwd_us = 1;
+  repeated sint64 rev_us = 2;
+  // Both clocks said they were synchronised.
+  bool synced = 3;
+  uint32 dscp_sent = 4;
+  // The DSCP the test packets arrived with, if the reflector could tell.
+  optional uint32 dscp_seen = 5;
 }
 
 // Run an on_alert trace of the snapshot (§21.9 P12) for `for_ms` from now,

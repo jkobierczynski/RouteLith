@@ -111,6 +111,28 @@ pub struct RoundResult {
     pub meta: ProbeMeta,
     /// HTTP detail (phase timings, certificate); `None` for other probes.
     pub http: Option<HttpRound>,
+    /// UDP reflector detail (one-way delays, DSCP); `None` for other
+    /// probes and other UDP modes.
+    pub udp: Option<UdpRound>,
+}
+
+/// What a UDP reflector round measured beyond the RTT (§21.11 H6).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UdpRound {
+    /// Forward (here to the reflector) and return delay per answered
+    /// sample, in send order, in microseconds. Either can be negative when
+    /// the clocks are not in step.
+    pub fwd_us: Vec<i64>,
+    pub rev_us: Vec<i64>,
+    /// Both ends said their clock is synchronised (the S bit of TWAMP's
+    /// error estimate), so the one-way delays mean something.
+    pub synced: bool,
+    /// The DSCP the probes were sent with.
+    pub dscp_sent: u8,
+    /// The DSCP a Routelith reflector saw arrive (the most common one of
+    /// the round); `None` when no reply said (another reflector, or one
+    /// that cannot read it).
+    pub dscp_seen: Option<u8>,
 }
 
 /// What an HTTP round measured beyond each sample's selected metric (§4.6).

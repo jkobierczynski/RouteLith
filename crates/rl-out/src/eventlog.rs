@@ -17,7 +17,8 @@ use crate::{Failure, Sink};
 pub const SOURCE: &str = "Routelith";
 
 /// The event ID and level of each kind of event. IDs 1000-1099 are alerts
-/// and changes on targets, 1100-1199 paths (M3.5), 2000-2099 agents (M3),
+/// and changes on targets, 1100-1199 paths (M3.5),
+/// 1200-1299 the M4 measurements, 2000-2099 agents (M3),
 /// 3000-3099 the server.
 pub fn event_id(kind: EventKind) -> (u32, Level) {
     match kind {
@@ -40,6 +41,10 @@ pub fn event_id(kind: EventKind) -> (u32, Level) {
         EventKind::TraceSkipped => (1104, Level::Warning),
         EventKind::SharedHop => (1105, Level::Warning),
         EventKind::SharedHopCleared => (1106, Level::Information),
+        EventKind::DscpRemarked => (1200, Level::Warning),
+        EventKind::DscpRestored => (1201, Level::Information),
+        EventKind::ReflectorOverloaded => (1202, Level::Warning),
+        EventKind::ReflectorOk => (1203, Level::Information),
         EventKind::Unknown => (3099, Level::Information),
     }
 }

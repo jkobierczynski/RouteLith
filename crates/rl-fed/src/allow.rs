@@ -8,7 +8,7 @@
 //!   `2001:db8::/32`), a host name (`erp.example.be`) or every name under
 //!   a domain (`*.example.be`);
 //! - how: a probe type, optionally with a port (`icmp`, `tcp`, `tcp:443`,
-//!   `dns`, `dns:53`, `http`, `http:8080`).
+//!   `dns`, `dns:53`, `http`, `http:8080`, `udp`, `udp:862`).
 //!
 //! A target must match a "where" entry when there are any, and a "how"
 //! entry when there are any; an empty list allows everything. A target
@@ -36,7 +36,7 @@ struct How {
     port: Option<u16>,
 }
 
-const KINDS: [&str; 4] = ["icmp", "tcp", "dns", "http"];
+const KINDS: [&str; 5] = ["icmp", "tcp", "dns", "http", "udp"];
 
 /// The parsed allow-list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -84,7 +84,7 @@ impl AllowList {
             list.wheres.push(parse_where(&s).ok_or_else(|| {
                 bad(
                     "give an address, a network (10.0.0.0/8), a host name, *.domain, \
-                     or a probe type (icmp, tcp, tcp:443, dns, http)",
+                     or a probe type (icmp, tcp, tcp:443, dns, http, udp)",
                 )
             })?);
         }
@@ -102,6 +102,7 @@ impl AllowList {
             ProbeConfig::Tcp { port, .. } => ("tcp", Some(*port)),
             ProbeConfig::Dns(d) => ("dns", Some(d.port)),
             ProbeConfig::Http(h) => ("http", Some(h.port)),
+            ProbeConfig::Udp(u) => ("udp", Some(u.port)),
         };
         if !self.hows.is_empty()
             && !self

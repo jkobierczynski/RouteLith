@@ -92,6 +92,7 @@ fn add_trace(dir: &std::path::Path, w: &mut Writer) -> rl_web::TraceInfo {
             url: None,
             step_ms: 60_000,
             pings: 24,
+            one_way: Vec::new(),
         })
         .collect();
     rl_web::TraceInfo {
@@ -343,6 +344,7 @@ fn fixture() -> Fixture {
             url: Some("http://gw.example/".into()),
             step_ms: 300_000,
             pings: 4,
+            one_way: Vec::new(),
         }],
         latest,
         vantage: "home".into(),

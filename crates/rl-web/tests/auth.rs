@@ -96,6 +96,7 @@ fn fixture_with(
             url: None,
             step_ms: 60_000,
             pings: 4,
+            one_way: Vec::new(),
         }],
         latest: Arc::default(),
         vantage: "local".into(),

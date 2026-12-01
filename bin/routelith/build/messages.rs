@@ -2,10 +2,11 @@
 // and a test in src/main.rs.
 
 /// Event ID ranges routelith writes (see rl-out's `event_id`): alerts and
-/// target changes (with path changes at 1100–1199), agents, the server.
+/// target changes (path changes at 1100–1199, the M4 measurements at
+/// 1200–1299), agents, the server.
 /// Every ID shows its first insertion string, the event's message, as its
 /// text.
-const RANGES: [(u32, u32); 3] = [(1000, 1199), (2000, 2099), (3000, 3099)];
+const RANGES: [(u32, u32); 3] = [(1000, 1299), (2000, 2099), (3000, 3099)];
 
 /// The text of every ID. `!s!` (a string of the function's own width, so
 /// UTF-16 here) marks the insertion as literal text: without a format,

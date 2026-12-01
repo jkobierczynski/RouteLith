@@ -223,12 +223,14 @@ impl Assignments {
 }
 
 /// What an agent can measure, as it reports in Hello.
-pub const CAPABILITIES: [&str; 7] = [
+pub const CAPABILITIES: [&str; 9] = [
     "icmp4",
     "icmp6",
     "tcp",
     "dns",
     "http",
+    "udp",
+    "udp-unreachable",
     "trace",
     "trace_on_alert",
 ];
@@ -368,6 +370,10 @@ pub fn missing(spec: &Spec, capabilities: &[String]) -> Option<String> {
         ProbeConfig::Tcp { .. } => has("tcp"),
         ProbeConfig::Dns(_) => has("dns"),
         ProbeConfig::Http(_) => has("http"),
+        ProbeConfig::Udp(u) if u.mode == rl_core::config::UdpMode::Unreachable => {
+            has("udp-unreachable")
+        }
+        ProbeConfig::Udp(_) => has("udp"),
     };
     if ok {
         return None;
@@ -375,6 +381,9 @@ pub fn missing(spec: &Spec, capabilities: &[String]) -> Option<String> {
     Some(match &spec.probe {
         ProbeConfig::Icmp { .. } => {
             "the agent cannot send ICMP for this family (no permission)".to_string()
+        }
+        ProbeConfig::Udp(u) if u.mode == rl_core::config::UdpMode::Unreachable => {
+            "the agent does not support udp unreachable probes (Linux only)".to_string()
         }
         p => format!("the agent does not support {} probes", p.name()),
     })
@@ -406,7 +415,36 @@ pub fn to_wire(
         flags: u32::from(r.flags),
         http,
         sweep: None,
+        udp: None,
     }
+}
+
+/// A UDP reflector round's one-way delays and DSCP, for the wire.
+pub fn udp_to_wire(u: &rl_core::UdpRound) -> pb::UdpSummary {
+    pb::UdpSummary {
+        fwd_us: u.fwd_us.clone(),
+        rev_us: u.rev_us.clone(),
+        synced: u.synced,
+        dscp_sent: u32::from(u.dscp_sent),
+        dscp_seen: u.dscp_seen.map(u32::from),
+    }
+}
+
+/// The one-way delays and DSCP from the wire. DSCPs above 63 are refused.
+pub fn udp_from_wire(u: &pb::UdpSummary) -> Result<rl_core::UdpRound, String> {
+    let dscp = |v: u32| {
+        u8::try_from(v)
+            .ok()
+            .filter(|&d| d < 64)
+            .ok_or_else(|| format!("DSCP {v} is out of range"))
+    };
+    Ok(rl_core::UdpRound {
+        fwd_us: u.fwd_us.clone(),
+        rev_us: u.rev_us.clone(),
+        synced: u.synced,
+        dscp_sent: dscp(u.dscp_sent)?,
+        dscp_seen: u.dscp_seen.map(dscp).transpose()?,
+    })
 }
 
 /// A round from the wire, as the store keeps it. Out-of-range numbers are
@@ -633,5 +671,38 @@ mod tests {
         let mut bad = w;
         bad.resolved = vec![1, 2, 3];
         assert!(from_wire(&bad).is_err());
+    }
+
+    #[test]
+    fn one_way_delays_survive_the_wire() {
+        let u = rl_core::UdpRound {
+            fwd_us: vec![1200, -30],
+            rev_us: vec![900, 2100],
+            synced: true,
+            dscp_sent: 46,
+            dscp_seen: Some(0),
+        };
+        let mut w = to_wire(
+            1,
+            2,
+            &StoredRound {
+                ts_ms: 0,
+                sent: 2,
+                rtts_us: vec![1, 2],
+                errors: ErrorCounts::default(),
+                resolved: None,
+                timing: None,
+                flags: 0,
+            },
+            None,
+        );
+        w.udp = Some(udp_to_wire(&u));
+        let back =
+            <pb::Round as prost::Message>::decode(prost::Message::encode_to_vec(&w).as_slice())
+                .unwrap();
+        assert_eq!(udp_from_wire(back.udp.as_ref().unwrap()).unwrap(), u);
+        let mut bad = udp_to_wire(&u);
+        bad.dscp_seen = Some(64);
+        assert!(udp_from_wire(&bad).is_err());
     }
 }

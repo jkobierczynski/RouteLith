@@ -415,6 +415,7 @@ jobs:
       - run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
       - run: node tests/ui/path.mjs target/debug/routelith
       - run: node tests/ui/trace-now.mjs target/debug/routelith
+      - run: node tests/ui/oneway.mjs target/debug/routelith
 
   check-macos:
     name: check (macos-latest)

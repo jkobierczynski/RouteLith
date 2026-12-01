@@ -11,9 +11,10 @@ and M3 (agents) are done; so is M3.5 (path monitoring):
 `routelith trace`, an unprivileged hop-by-hop trace with a live table,
 continuous traces from the server and from agents, a path view, traces
 on alert with pinned captures and shared-hop correlation (below). `routelith
-check icmp`, `check tcp`, `check dns` and
-`check http` work on Linux and Windows, and `routelith server` measures all
-four kinds of target. The server also answers HTTP on `127.0.0.1:8080`
+check icmp`, `check tcp`, `check dns`, `check http` and `check udp` work
+on Linux and Windows, and `routelith server` measures all five kinds of
+target. M4 is under way: hop diagnosis, the evidence report, and UDP with
+a TWAMP-Light reflector, one-way delays and the DSCP check (below). The server also answers HTTP on `127.0.0.1:8080`
 (`listen_ui` in `[server]`; `"off"` turns it off): a web UI with an overview
 matrix and smoke graphs per target, a read-only JSON API under `/api/v1`,
 server-rendered SVG and PNG graphs (`/api/v1/render/<id>.svg` or `.png`), Prometheus `/metrics` and `/healthz`.
@@ -79,7 +80,9 @@ set `sd_id` if your site has its own) and MSGID is the event kind; RFC
 On Windows, `type = "eventlog"` writes events to the Application log as
 source `Routelith`, for Event Viewer and for forwarding with WEF: event ID
 1000 alert raised (warning), 1001 alert cleared, 1002 address changed,
-1100 route changed, 1101 AS path changed (warning), 3000 server started,
+1100 route changed, 1101 AS path changed (warning), 1200 DSCP rewritten
+(warning), 1201 DSCP restored, 1202 reflector over its rate (warning), 1203
+reflector within its rate again, 3000 server started,
 3001 server stopped. The event's text is its first
 insertion string; the others are its fields in a fixed order (kind, time,
 vantage, target, family, series, rule, value, since, from, to; empty when
@@ -367,6 +370,64 @@ timing: kernel timestamps (ping socket), precision ±0.05 ms
 On Linux, ICMP runs without root through ping sockets; the user's group must
 be inside `net.ipv4.ping_group_range` (most distributions allow every group by
 default). On Windows it uses the ICMP helper API and needs no privileges.
+
+## UDP, one-way delay and DSCP
+
+`probe = "udp"` measures UDP round trips in one of three modes:
+
+- `mode = "reflector"` (the default, port 862): TWAMP-Light test packets
+  (RFC 5357, unauthenticated) to a reflector: another Routelith, or a
+  router that speaks TWAMP-Light. The round trip leaves out the time the
+  reflector held the packet. Each round also gives the forward and return
+  delay, stored as the child series `<target>#fwd` and `<target>#rev` and
+  drawn under the target's graph. They are only as good as the two clocks:
+  a round is flagged unsynced unless both ends say they are synchronised
+  (on Linux from the kernel's NTP state; Windows always says it is not),
+  and a negative delay from clocks out of step counts as 0.
+- `mode = "echo"` (port 7): RFC 862 echo; a reply must match exactly.
+- `mode = "unreachable"` (port 33434, Linux only): a closed port's ICMP
+  port unreachable is the answer.
+
+`dscp` (0 to 63, or `ef`, `af41`, `cs1`, `be` and so on) marks the test
+packets. A Routelith reflector writes the DSCP the packets arrived with
+into its answer; when it differs from the one sent, a `dscp_remarked`
+event says so ("DSCP ef (46) sent, arrived as be (0)"), and
+`dscp_restored` follows when it arrives unchanged again. Only Linux (and
+other Unix) senders mark the packets: Windows ignores the request without
+its QoS policy API, so a Windows vantage does no DSCP check. Only a Linux
+reflector can read the DSCP that arrived; others answer without it. `size` is the UDP
+payload (48 to 1472 bytes for a reflector, default 56); a reflector never
+answers with more bytes than it got.
+
+A `[reflector]` table, on the server or in an agent's `agent.toml`, runs
+the reflector others measure against:
+
+```toml
+[reflector]
+listen = ["0.0.0.0:862", "[::]:862"]   # a bare address takes port 862
+max_pps = 1000            # answered per second, from everyone
+per_source_pps = 100      # ... and from one source address
+allow = ["192.0.2.0/24"]  # only these sources; empty answers everyone
+```
+
+It answers only well-formed test packets, from allowed sources, within
+both rates; the rest are counted in
+`routelith_reflector_packets_total{result="answered|rate_limited|denied|malformed"}`.
+A minute with packets over the rate raises `reflector_overloaded`, and a
+quiet minute `reflector_ok` (an agent prints them). Port 862 is below 1024:
+on Linux the server needs `CAP_NET_BIND_SERVICE` (or pick a port of 1024
+or more); Windows has no such limit, but its firewall must let UDP in.
+`routelith reflect` runs a reflector in the foreground without a server,
+and `routelith check udp HOST --dscp ef` measures one round:
+
+```text
+UDP reflector 192.0.2.10 (192.0.2.10) port 862: 5 samples, 56-byte payload, DSCP ef (46)
+  ...
+--- 5 sent, 5 received, 0.0% loss
+rtt min/median/p90/max = 0.274/0.296/0.303/0.303 ms
+one-way min/median/max = fwd 0.204/0.219/0.222 rev 0.070/0.074/0.083 ms (both clocks synchronised)
+dscp ef (46) sent, arrived unchanged as ef (46)
+```
 
 ## Agents
 

@@ -18,6 +18,14 @@ data_dir = "/var/lib/routelith"
 # asn_db = "/var/lib/routelith/ip2asn-combined.tsv.gz"  # iptoasn.com file: AS numbers of trace hops
 # prometheus_hops = false  # /metrics: loss and RTT of every trace hop too
 
+# A TWAMP-Light reflector, so other Routelith servers and agents (and routers
+# that speak TWAMP-Light) can measure against this host. Off unless listed.
+# [reflector]
+# listen = ["0.0.0.0:862", "[::]:862"]   # a bare address takes port 862
+# max_pps = 1000            # test packets answered per second, from everyone
+# per_source_pps = 100      # ... and from one source address
+# allow = ["192.0.2.0/24"]  # only these sources; empty answers everyone
+
 # Settings here apply to every target unless a group or target overrides them.
 [defaults]
 step    = "300s"   # one round per step, aligned to the wall clock; must divide a day
@@ -35,7 +43,9 @@ pings   = 20       # samples per round
 # Each target measures ICMP echo unless it sets probe = "tcp" (connect time to
 # its port; mode = "banner" times the server's first byte instead) or
 # probe = "dns" (one query per sample to server; see the dns-quad9-query target)
-# or probe = "http" (one request per sample to url; see the web target).
+# or probe = "http" (one request per sample to url; see the web target)
+# or probe = "udp" (to a TWAMP-Light reflector, with one-way delays and the
+# DSCP check; mode = "echo" or "unreachable"; see the reflector target).
 
 # Alert rules. A target uses a rule when its alerts setting (in [defaults],
 # a group or the target) names it. Raised and cleared alerts are written to
@@ -205,3 +215,10 @@ parent = "gateway"
   metric = "ttfb"   # ttfb, total, connect or tls
   # body_regex = "Example Domain"
   # ca_file    = "/etc/routelith/private-ca.pem"
+
+  [[group.target]]
+  name  = "reflector"
+  probe = "udp"            # mode = "reflector" (port 862), "echo" (7) or "unreachable" (Linux)
+  host  = "192.0.2.10"     # another Routelith with [reflector], or a TWAMP-Light router
+  dscp  = "ef"             # sent with EF; a network that rewrites it raises dscp_remarked
+  # size = 56              # UDP payload bytes; a reflector needs 48 or more

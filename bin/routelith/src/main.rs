@@ -1,6 +1,6 @@
 //! The `routelith` binary: one executable, several modes (architecture doc §3).
 //!
-//! `server`, `service install|uninstall`, `check icmp|tcp|dns|http`,
+//! `server`, `service install|uninstall`, `check icmp|tcp|dns|http|udp`, `reflect`,
 //! `ctl calibrate`, `ctl verify`, `ctl render`, `ctl import smokeping`,
 //! `ctl user`, `ctl agent`, `agent enroll|run` and `trace` work.
 #![forbid(unsafe_code)]
@@ -13,8 +13,10 @@ mod check;
 mod evidence;
 mod health;
 mod import;
+mod oneway;
 mod pathreport;
 mod pathwatch;
+mod reflect;
 mod render;
 mod report;
 mod server;
@@ -45,6 +47,9 @@ enum Command {
         #[command(subcommand)]
         probe: CheckProbe,
     },
+    /// Answer TWAMP-Light test packets in the foreground, so others can
+    /// measure against this host (the `[reflector]` table without a server).
+    Reflect(reflect::ReflectArgs),
     /// Trace the path to a host hop by hop from this machine (no root needed).
     Trace(trace::TraceArgs),
     /// Run as an agent that measures for a server (§21.7).
@@ -74,6 +79,9 @@ enum CheckProbe {
     Dns(check::DnsArgs),
     /// HTTP(S) request timing: connect, TLS, time to first byte, total.
     Http(check::HttpArgs),
+    /// UDP round trips to a TWAMP-Light reflector (with one-way delays and
+    /// the DSCP check), an echo service, or a closed port.
+    Udp(check::UdpArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -135,6 +143,10 @@ fn main() -> ExitCode {
         Command::Check {
             probe: CheckProbe::Http(args),
         } => run(check::http(args)),
+        Command::Check {
+            probe: CheckProbe::Udp(args),
+        } => run(check::udp(args)),
+        Command::Reflect(args) => run(reflect::run(args)),
         Command::Ctl {
             action: CtlAction::Calibrate(args),
         } => calibrate::run(&args),
@@ -252,10 +264,11 @@ mod tests {
                     assert_eq!(at, b.len());
                 }
             }
-            assert_eq!(ids, 400);
+            assert_eq!(ids, 500);
             assert!(RANGES.iter().any(|&(l, h)| (l..=h).contains(&1000)));
             assert!(RANGES.iter().any(|&(l, h)| (l..=h).contains(&3001)));
             assert!(RANGES.iter().any(|&(l, h)| (l..=h).contains(&1101)));
+            assert!(RANGES.iter().any(|&(l, h)| (l..=h).contains(&1203)));
         }
     }
 }

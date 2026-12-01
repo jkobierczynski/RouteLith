@@ -109,9 +109,77 @@ fn classify_v6(a: Ipv6Addr) -> AddrClass {
     }
 }
 
+/// An address (whole) or network (`10.0.0.0/8`, `2001:db8::/32`), with
+/// IPv4-mapped IPv6 taken as IPv4.
+pub fn parse_prefix(s: &str) -> Option<(IpAddr, u8)> {
+    let s = s.trim();
+    let (a, len) = match s.split_once('/') {
+        Some((a, l)) => (a, Some(l)),
+        None => (s, None),
+    };
+    let addr = canonical(
+        a.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse()
+            .ok()?,
+    );
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let len = match len {
+        None => max,
+        Some(l) => l.parse::<u8>().ok().filter(|l| *l <= max)?,
+    };
+    Some((addr, len))
+}
+
+/// Whether `addr` is in `net/len` (IPv4-mapped IPv6 taken as IPv4).
+pub fn in_prefix(addr: IpAddr, net: IpAddr, len: u8) -> bool {
+    match (canonical(addr), canonical(net)) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(len.min(32)))
+                .unwrap_or(0);
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let mask = u128::MAX
+                .checked_shl(128 - u32::from(len.min(128)))
+                .unwrap_or(0);
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    }
+}
+
+/// IPv4-mapped IPv6 addresses count as IPv4.
+pub fn canonical(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixes_parse_and_match() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (n, l) = parse_prefix("10.0.0.0/8").unwrap();
+        assert!(in_prefix(ip("10.1.2.3"), n, l));
+        assert!(!in_prefix(ip("11.0.0.1"), n, l));
+        assert!(in_prefix(ip("::ffff:10.9.9.9"), n, l));
+        let (n, l) = parse_prefix("192.0.2.7").unwrap();
+        assert_eq!(l, 32);
+        assert!(in_prefix(ip("192.0.2.7"), n, l) && !in_prefix(ip("192.0.2.8"), n, l));
+        let (n, l) = parse_prefix("2001:db8::/32").unwrap();
+        assert!(in_prefix(ip("2001:db8:1::1"), n, l) && !in_prefix(ip("10.0.0.1"), n, l));
+        assert_eq!(
+            parse_prefix("0.0.0.0/0").map(|(n, l)| in_prefix(ip("8.8.8.8"), n, l)),
+            Some(true)
+        );
+        assert!(parse_prefix("10.0.0.0/33").is_none() && parse_prefix("nope").is_none());
+    }
 
     fn c(s: &str) -> AddrClass {
         classify(s.parse().unwrap())

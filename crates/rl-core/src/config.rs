@@ -80,7 +80,7 @@ const MAX_SIZE: i64 = 65_507;
 /// Smallest payload: it carries the 8-byte nonce.
 const MIN_SIZE: i64 = 8;
 const MAX_NAME_LEN: usize = 64;
-const AVAILABLE: &str = "this version measures \"icmp\", \"tcp\", \"dns\" and \"http\"";
+const AVAILABLE: &str = "this version measures \"icmp\", \"tcp\", \"udp\", \"dns\" and \"http\"";
 
 /// A validated configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +103,8 @@ pub struct Config {
     pub outputs: Vec<Output>,
     /// Service levels the SLA report checks, in file order (§21.5 F13).
     pub slas: Vec<Sla>,
+    /// The TWAMP-Light reflector of this server, if any (§21.11 H5).
+    pub reflector: Option<ReflectorConfig>,
 }
 
 /// A `[[sla]]` table: what its targets must reach each month.
@@ -271,6 +273,8 @@ pub enum ProbeConfig {
     Dns(DnsConfig),
     /// One HTTP(S) request per sample on a fresh connection (§4.6).
     Http(HttpConfig),
+    /// One UDP datagram per sample (§4.4, §21.11 H5).
+    Udp(UdpConfig),
 }
 
 /// An HTTP target's request and what counts as success (§4.6).
@@ -511,6 +515,7 @@ impl ProbeConfig {
             Self::Tcp { .. } => "tcp",
             Self::Dns(_) => "dns",
             Self::Http(_) => "http",
+            Self::Udp(_) => "udp",
         }
     }
 }
@@ -533,6 +538,183 @@ impl TcpMode {
             Self::Connect => "connect",
             Self::Banner => "banner",
         }
+    }
+}
+
+/// A UDP target's settings (§4.4, §21.11 H5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct UdpConfig {
+    pub port: u16,
+    pub mode: UdpMode,
+    /// DSCP (0 to 63) the probes are sent with.
+    pub dscp: u8,
+    /// UDP payload bytes per probe (a reflector test packet is at least
+    /// [`UDP_REFLECTOR_MIN_SIZE`]).
+    pub payload_size: u16,
+}
+
+/// What a UDP sample expects back.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum UdpMode {
+    /// A TWAMP-Light reflector (RFC 5357, unauthenticated): RTT without
+    /// the reflector's hold time, one-way delays and, from a Routelith
+    /// reflector, the DSCP it saw.
+    #[default]
+    Reflector,
+    /// An echo service (RFC 862): the same payload back.
+    Echo,
+    /// A closed port: the time until ICMP port unreachable (Linux only).
+    Unreachable,
+}
+
+impl UdpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reflector => "reflector",
+            Self::Echo => "echo",
+            Self::Unreachable => "unreachable",
+        }
+    }
+
+    /// The port when none is configured: TWAMP's 862, echo's 7, and
+    /// traceroute's first port for unreachable.
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Reflector => 862,
+            Self::Echo => 7,
+            Self::Unreachable => 33434,
+        }
+    }
+}
+
+/// Smallest reflector test packet: room for the reflector's 41-byte reply
+/// and the DSCP it saw, as a reflector never answers with more bytes than
+/// it got.
+pub const UDP_REFLECTOR_MIN_SIZE: u16 = 48;
+
+/// DSCP names: class selectors, assured forwarding and EF.
+pub fn parse_dscp(s: &str) -> Option<u8> {
+    let s = s.trim().to_ascii_lowercase();
+    if let Ok(n) = s.parse::<u8>() {
+        return (n <= 63).then_some(n);
+    }
+    match s.as_str() {
+        "be" | "default" | "df" => Some(0),
+        "ef" => Some(46),
+        "va" | "voice-admit" => Some(44),
+        "le" => Some(1),
+        _ => {
+            if let Some(n) = s.strip_prefix("cs").and_then(|n| n.parse::<u8>().ok()) {
+                return (n <= 7).then_some(n * 8);
+            }
+            let (c, d) = s.strip_prefix("af")?.split_at_checked(1)?;
+            let (c, d) = (c.parse::<u8>().ok()?, d.parse::<u8>().ok()?);
+            ((1..=4).contains(&c) && (1..=3).contains(&d)).then_some(c * 8 + d * 2)
+        }
+    }
+}
+
+/// A DSCP's name where it has one (`ef`, `af41`, `cs1`), else its number.
+pub fn dscp_name(d: u8) -> String {
+    match d {
+        0 => "be (0)".into(),
+        46 => "ef (46)".into(),
+        44 => "va (44)".into(),
+        1 => "le (1)".into(),
+        d if d % 8 == 0 => format!("cs{} ({d})", d / 8),
+        d if (1..=4).contains(&(d / 8)) && matches!(d % 8, 2 | 4 | 6) => {
+            format!("af{}{} ({d})", d / 8, (d % 8) / 2)
+        }
+        d => d.to_string(),
+    }
+}
+
+/// The `[reflector]` table (§21.11 H5): a TWAMP-Light reflector others
+/// measure against. Agents take the same keys in agent.toml.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectorConfig {
+    pub listen: Vec<std::net::SocketAddr>,
+    /// Most test packets answered per second, from everyone.
+    pub max_pps: u32,
+    /// Most answered per second for one source address.
+    pub per_source_pps: u32,
+    /// Sources answered (address, prefix length); empty answers all.
+    pub allow: Vec<(IpAddr, u8)>,
+}
+
+/// TWAMP's port, where a reflector listens unless told otherwise.
+pub const REFLECTOR_PORT: u16 = 862;
+pub const DEFAULT_REFLECTOR_PPS: u32 = 1_000;
+pub const DEFAULT_REFLECTOR_SOURCE_PPS: u32 = 100;
+
+impl ReflectorConfig {
+    /// Build from the file's values. `listen` entries are `addr:port`,
+    /// `[v6]:port` or a bare address (port 862).
+    pub fn from_parts(
+        listen: &[String],
+        max_pps: Option<i64>,
+        per_source_pps: Option<i64>,
+        allow: &[String],
+    ) -> Result<ReflectorConfig, String> {
+        if listen.is_empty() {
+            return Err("listen needs at least one address, such as \"0.0.0.0:862\"".into());
+        }
+        let mut addrs = Vec::new();
+        for l in listen {
+            let t = l.trim();
+            let a = t
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .or_else(|| {
+                    t.trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<IpAddr>()
+                        .ok()
+                        .map(|ip| std::net::SocketAddr::new(ip, REFLECTOR_PORT))
+                })
+                .ok_or_else(|| {
+                    format!("listen {l:?}: give an address and port, such as \"0.0.0.0:862\" or \"[::]:862\"")
+                })?;
+            addrs.push(a);
+        }
+        let pps = |v: Option<i64>, key: &str, default: u32| match v {
+            None => Ok(default),
+            Some(n) => u32::try_from(n)
+                .ok()
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or_else(|| format!("{key} must be 1 to 100000")),
+        };
+        let max_pps = pps(max_pps, "max_pps", DEFAULT_REFLECTOR_PPS)?;
+        let per_source_pps = pps(
+            per_source_pps,
+            "per_source_pps",
+            DEFAULT_REFLECTOR_SOURCE_PPS.min(max_pps),
+        )?;
+        let allow = allow
+            .iter()
+            .map(|a| {
+                crate::addr::parse_prefix(a).ok_or_else(|| {
+                    format!("allow {a:?}: give an address or a network such as 10.0.0.0/8")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ReflectorConfig {
+            listen: addrs,
+            max_pps,
+            per_source_pps,
+            allow,
+        })
+    }
+
+    /// Whether test packets from `src` are answered.
+    pub fn allows(&self, src: IpAddr) -> bool {
+        self.allow.is_empty()
+            || self
+                .allow
+                .iter()
+                .any(|&(net, len)| crate::addr::in_prefix(src, net, len))
     }
 }
 
@@ -686,6 +868,17 @@ struct RawConfig {
     outputs: Vec<Spanned<RawOutput>>,
     #[serde(default, rename = "sla")]
     slas: Vec<Spanned<RawSla>>,
+    reflector: Option<Spanned<RawReflector>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReflector {
+    listen: Spanned<toml::Value>,
+    max_pps: Option<i64>,
+    per_source_pps: Option<i64>,
+    #[serde(default)]
+    allow: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -918,6 +1111,7 @@ settings_struct!(RawTarget {
     tls_verify: Option<Spanned<toml::Value>>,
     ca_file: Option<Spanned<toml::Value>>,
     sni: Option<Spanned<toml::Value>>,
+    dscp: Option<Spanned<toml::Value>>,
 });
 
 // ---- validation -----------------------------------------------------------
@@ -1084,6 +1278,10 @@ impl Validator<'_> {
         let silences = self.silences(&raw.silences, &target_names, &group_names);
         let outputs = self.outputs(&raw.outputs, &target_names, &group_names);
         let slas = self.slas(&raw.slas, &target_names, &group_names);
+        let reflector = match &raw.reflector {
+            None => Some(None),
+            Some(r) => self.reflector(r).map(Some),
+        };
 
         let server = server?;
         // The trace budget (§21.9 P11): continuous traces in file order up
@@ -1192,6 +1390,7 @@ impl Validator<'_> {
             silences,
             outputs,
             slas,
+            reflector: reflector?,
         })
     }
 
@@ -2741,12 +2940,9 @@ impl Validator<'_> {
             Some((_, "tcp")) => "tcp",
             Some((_, "dns")) => "dns",
             Some((_, "http" | "https")) => "http",
+            Some((_, "udp")) => "udp",
             Some((probe, p)) => {
-                let msg = if p == "udp" {
-                    format!("probe {p:?} is not available yet; {AVAILABLE}")
-                } else {
-                    format!("unknown probe {p:?}; {AVAILABLE}")
-                };
+                let msg = format!("unknown probe {p:?}; {AVAILABLE}");
                 self.error(&probe.span(), msg);
                 // Still check the target's own schedule values.
                 self.check_layer(s);
@@ -2769,8 +2965,9 @@ impl Validator<'_> {
             ("recursion", &raw.recursion, kind == "dns"),
             ("expect_rcode", &raw.expect_rcode, kind == "dns"),
             ("expect_answers", &raw.expect_answers, kind == "dns"),
-            ("port", &raw.port, kind == "tcp" || kind == "dns"),
-            ("mode", &raw.mode, kind == "tcp"),
+            ("port", &raw.port, matches!(kind, "tcp" | "dns" | "udp")),
+            ("mode", &raw.mode, kind == "tcp" || kind == "udp"),
+            ("dscp", &raw.dscp, kind == "udp"),
         ] {
             if let (Some(v), false) = (value, applies) {
                 self.error(&v.span(), format!("{key} does not apply to {kind} targets"));
@@ -2778,13 +2975,14 @@ impl Validator<'_> {
         }
         // Only the target's own `size`: a group or [defaults] size is a
         // shared ICMP default and may sit above TCP targets.
-        if let (Some(v), false) = (&raw.size, kind == "icmp") {
+        if let (Some(v), false) = (&raw.size, kind == "icmp" || kind == "udp") {
             self.error(&v.span(), format!("size does not apply to {kind} targets"));
         }
         let probe = match kind {
             "tcp" => self.tcp(raw),
             "dns" => self.dns(raw),
             "http" => self.http(raw),
+            "udp" => self.udp(raw),
             _ => None,
         };
         // A DNS target's host is its server; an HTTP target's is in its URL.
@@ -2904,7 +3102,7 @@ impl Validator<'_> {
                 timeout: timeout?,
             },
             probe: match kind {
-                "tcp" | "dns" | "http" => probe?,
+                "tcp" | "dns" | "http" | "udp" => probe?,
                 _ => ProbeConfig::Icmp {
                     payload_size: size?,
                 },
@@ -3217,6 +3415,97 @@ impl Validator<'_> {
             );
             None
         }
+    }
+
+    /// The `[reflector]` table.
+    fn reflector(&mut self, r: &Spanned<RawReflector>) -> Option<ReflectorConfig> {
+        let raw = r.get_ref();
+        let listen = match raw.listen.get_ref() {
+            toml::Value::String(s) => vec![s.clone()],
+            toml::Value::Array(a) if a.iter().all(toml::Value::is_str) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => {
+                self.error(
+                    &raw.listen.span(),
+                    "listen must be an address or a list of them, such as \"0.0.0.0:862\"",
+                );
+                return None;
+            }
+        };
+        match ReflectorConfig::from_parts(&listen, raw.max_pps, raw.per_source_pps, &raw.allow) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                self.error(&r.span(), format!("[reflector]: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The UDP settings of a target: `mode`, `port` (by mode), `dscp` and
+    /// `size` (the target's own; a shared ICMP default does not apply).
+    fn udp(&mut self, raw: &RawTarget) -> Option<ProbeConfig> {
+        let mode = match &raw.mode {
+            None => Some(UdpMode::default()),
+            Some(v) => match v.get_ref().as_str() {
+                Some("reflector") => Some(UdpMode::Reflector),
+                Some("echo") => Some(UdpMode::Echo),
+                Some("unreachable") => Some(UdpMode::Unreachable),
+                _ => {
+                    self.error(
+                        &v.span(),
+                        "mode must be \"reflector\", \"echo\" or \"unreachable\"",
+                    );
+                    None
+                }
+            },
+        };
+        let port = self.port(raw, Some(mode.unwrap_or_default().default_port()), "udp");
+        let dscp = match &raw.dscp {
+            None => Some(0),
+            Some(v) => {
+                let parsed = match v.get_ref() {
+                    toml::Value::Integer(n) => u8::try_from(*n).ok().filter(|n| *n <= 63),
+                    toml::Value::String(s) => parse_dscp(s),
+                    _ => None,
+                };
+                if parsed.is_none() {
+                    self.error(
+                        &v.span(),
+                        "dscp must be 0 to 63 or a name such as \"ef\", \"af41\" or \"cs1\"",
+                    );
+                }
+                parsed
+            }
+        };
+        let min = if mode == Some(UdpMode::Reflector) {
+            UDP_REFLECTOR_MIN_SIZE
+        } else {
+            1
+        };
+        let size = match &raw.size {
+            None => Some(min.max(DEFAULT_SIZE)),
+            Some(v) => match u16::try_from(*v.get_ref()) {
+                Ok(n) if (min..=1472).contains(&n) => Some(n),
+                _ => {
+                    self.error(
+                        &v.span(),
+                        format!(
+                            "size of a udp {} target must be {min} to 1472 bytes",
+                            mode.unwrap_or_default().as_str()
+                        ),
+                    );
+                    None
+                }
+            },
+        };
+        Some(ProbeConfig::Udp(UdpConfig {
+            port: port?,
+            mode: mode?,
+            dscp: dscp?,
+            payload_size: size?,
+        }))
     }
 
     /// The TCP settings of a target: `port` (required) and `mode`.
@@ -4761,19 +5050,113 @@ name = "G"
     }
 
     #[test]
-    fn later_probes_get_a_clear_message() {
+    fn unknown_probes_list_the_ones_available() {
         let src = r#"[server]
 data_dir = "/tmp/rl"
 [[group]]
 name = "G"
   [[group.target]]
-  name = "reflector"
-  probe = "udp"
+  name = "phone"
+  probe = "sip"
   host = "10.0.0.9"
 "#;
         let e = errors(src);
         assert_eq!(e.len(), 1, "{e:?}");
-        assert!(e[0].contains("not available yet"), "{e:?}");
+        assert!(e[0].contains("\"udp\""), "{e:?}");
+    }
+
+    #[test]
+    fn udp_targets_take_a_mode_port_dscp_and_size() {
+        let src = r#"[server]
+data_dir = "/tmp/rl"
+[reflector]
+listen = ["0.0.0.0", "[::]:8620"]
+per_source_pps = 20
+allow = ["192.0.2.0/24", "2001:db8::/32"]
+[[group]]
+name = "G"
+  [[group.target]]
+  name = "twamp"
+  probe = "udp"
+  host = "10.0.0.9"
+  dscp = "ef"
+  [[group.target]]
+  name = "echo"
+  probe = "udp"
+  host = "10.0.0.9"
+  mode = "echo"
+  dscp = 10
+  size = 20
+  [[group.target]]
+  name = "closed"
+  probe = "udp"
+  host = "10.0.0.9"
+  mode = "unreachable"
+  port = 40000
+"#;
+        let p = parse(src);
+        assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+        let c = p.config.unwrap();
+        let t = &c.targets;
+        let udp = |port, mode, dscp, payload_size| {
+            ProbeConfig::Udp(UdpConfig {
+                port,
+                mode,
+                dscp,
+                payload_size,
+            })
+        };
+        assert_eq!(t[0].probe, udp(862, UdpMode::Reflector, 46, 56));
+        assert_eq!(t[1].probe, udp(7, UdpMode::Echo, 10, 20));
+        assert_eq!(t[2].probe, udp(40000, UdpMode::Unreachable, 0, 56));
+        let r = c.reflector.unwrap();
+        assert_eq!(
+            r.listen,
+            ["0.0.0.0:862".parse().unwrap(), "[::]:8620".parse().unwrap()]
+        );
+        assert_eq!((r.max_pps, r.per_source_pps), (1000, 20));
+        assert!(r.allows("192.0.2.7".parse().unwrap()));
+        assert!(r.allows("2001:db8::1".parse().unwrap()));
+        assert!(!r.allows("198.51.100.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn udp_mistakes_are_reported() {
+        let target = |extra: &str| {
+            format!(
+                "[server]\ndata_dir = \"/tmp/rl\"\n[[group]]\nname = \"G\"\n  [[group.target]]\n  name = \"u\"\n  probe = \"udp\"\n  host = \"10.0.0.9\"\n{extra}"
+            )
+        };
+        for (extra, want) in [
+            ("  mode = \"twamp\"\n", "mode must be"),
+            ("  dscp = 64\n", "dscp must be"),
+            ("  dscp = \"gold\"\n", "dscp must be"),
+            ("  size = 40\n", "48 to 1472"),
+            ("  mode = \"echo\"\n  size = 1500\n", "1 to 1472"),
+        ] {
+            let e = errors(&target(extra));
+            assert!(e.iter().any(|m| m.contains(want)), "{extra}: {e:?}");
+        }
+        // dscp is for udp targets only.
+        let e = errors(
+            &target("").replace("probe = \"udp\"", "probe = \"tcp\"\n  port = 1\n  dscp = 1"),
+        );
+        assert!(e.iter().any(|m| m.contains("dscp")), "{e:?}");
+        for (table, want) in [
+            ("[reflector]\n", "listen"),
+            ("[reflector]\nlisten = \"nowhere\"\n", "nowhere"),
+            (
+                "[reflector]\nlisten = \"0.0.0.0\"\nmax_pps = 0\n",
+                "max_pps",
+            ),
+            (
+                "[reflector]\nlisten = \"0.0.0.0\"\nallow = [\"10.0.0.0/33\"]\n",
+                "10.0.0.0/33",
+            ),
+        ] {
+            let e = errors(&format!("[server]\ndata_dir = \"/tmp/rl\"\n{table}"));
+            assert!(e.iter().any(|m| m.contains(want)), "{table}: {e:?}");
+        }
     }
 
     #[test]
@@ -5305,7 +5688,7 @@ vantages = ["*"]
     fn shipped_example_is_valid() {
         let p = parse(include_str!("../../../examples/routelith.toml"));
         assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
-        assert_eq!(p.config.unwrap().targets.len(), 6);
+        assert_eq!(p.config.unwrap().targets.len(), 7);
     }
 
     #[test]
