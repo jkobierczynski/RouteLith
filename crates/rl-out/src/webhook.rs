@@ -417,6 +417,10 @@ pub(crate) fn title(e: &Event) -> String {
         EventKind::TraceSkipped => "trace skipped",
         EventKind::SharedHop => "shared hop",
         EventKind::SharedHopCleared => "shared hop cleared",
+        EventKind::DscpRemarked => "DSCP rewritten",
+        EventKind::DscpRestored => "DSCP kept again",
+        EventKind::ReflectorOverloaded => "reflector over its rate",
+        EventKind::ReflectorOk => "reflector within its rate",
         EventKind::Unknown => "event",
     };
     let rule = e

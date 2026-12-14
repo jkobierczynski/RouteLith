@@ -8,10 +8,11 @@ use std::time::{Duration, SystemTime};
 use clap::Args;
 use rl_core::config::{
     DNS_QTYPES, DNS_RCODES, DnsConfig, DnsTransport, HttpConfig, HttpMethod, HttpMetric, TcpMode,
-    parse_http_url, parse_status_ranges,
+    UDP_REFLECTOR_MIN_SIZE, UdpConfig, UdpMode, dscp_name, parse_dscp, parse_http_url,
+    parse_status_ranges,
 };
 use rl_core::{ResolvedTarget, RoundPlan, RoundResult, RoundStats, Sample, SampleError};
-use rl_probe::{DnsProbe, HttpProbe, IcmpConfig, IcmpProbe, Probe, TcpConfig, TcpProbe};
+use rl_probe::{DnsProbe, HttpProbe, IcmpConfig, IcmpProbe, Probe, TcpConfig, TcpProbe, UdpProbe};
 
 #[derive(Debug, Args)]
 pub(crate) struct IcmpArgs {
@@ -36,6 +37,38 @@ pub(crate) struct TcpArgs {
     /// Time until the server's first byte (SSH, SMTP) instead of the handshake.
     #[arg(long)]
     banner: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct UdpArgs {
+    /// Host name or IP address to measure.
+    host: String,
+    #[command(flatten)]
+    common: CommonArgs,
+    /// What answers: a TWAMP-Light reflector, an RFC 862 echo service, or
+    /// nothing (a closed port's ICMP port unreachable; Linux only).
+    #[arg(short, long, value_enum, default_value_t = UdpModeArg::Reflector)]
+    mode: UdpModeArg,
+    /// Port; 862 for a reflector, 7 for echo, 33434 for unreachable.
+    #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
+    /// DSCP to send with: 0 to 63 or a name such as ef, af41, cs1.
+    #[arg(short, long, default_value = "be", value_parser = dscp_arg)]
+    dscp: u8,
+    /// UDP payload size in bytes (a reflector needs at least 48).
+    #[arg(short = 's', long, default_value_t = 56)]
+    size: u16,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum UdpModeArg {
+    Reflector,
+    Echo,
+    Unreachable,
+}
+
+fn dscp_arg(s: &str) -> Result<u8, String> {
+    parse_dscp(s).ok_or_else(|| format!("{s:?} is not a DSCP (0 to 63, or ef, af41, cs1, …)"))
 }
 
 #[derive(Debug, Args)]
@@ -167,6 +200,51 @@ pub(crate) async fn tcp(args: TcpArgs) -> ExitCode {
             t.name,
             r.meta.resolved,
             r.samples.len(),
+        )
+    })
+    .await
+}
+
+pub(crate) async fn udp(args: UdpArgs) -> ExitCode {
+    let mode = match args.mode {
+        UdpModeArg::Reflector => UdpMode::Reflector,
+        UdpModeArg::Echo => UdpMode::Echo,
+        UdpModeArg::Unreachable => UdpMode::Unreachable,
+    };
+    let min = if mode == UdpMode::Reflector {
+        UDP_REFLECTOR_MIN_SIZE
+    } else {
+        1
+    };
+    if !(min..=1472).contains(&args.size) {
+        eprintln!(
+            "routelith check: the size of a udp {} round must be {min} to 1472 bytes",
+            mode.as_str()
+        );
+        return ExitCode::from(2);
+    }
+    let port = args.port.unwrap_or_else(|| mode.default_port());
+    let probe = match UdpProbe::new(UdpConfig {
+        port,
+        mode,
+        dscp: args.dscp,
+        payload_size: args.size,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("routelith check: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    run(&args.host, &args.common, &probe, |t, r| {
+        format!(
+            "UDP {} {} ({}) port {port}: {} samples, {}-byte payload, DSCP {}",
+            mode.as_str(),
+            t.name,
+            r.meta.resolved,
+            r.samples.len(),
+            r.meta.payload_size,
+            dscp_name(args.dscp)
         )
     })
     .await
@@ -415,6 +493,9 @@ fn render(header: &str, round: &RoundResult, quiet: bool) -> String {
             ms(max)
         );
     }
+    if let Some(u) = round.udp.as_ref().filter(|u| !u.fwd_us.is_empty()) {
+        one_way_lines(&mut out, u);
+    }
     let _ = writeln!(out, "timing: {}", round.meta.timing);
     if let Some(t) = round.http.as_ref().and_then(|h| h.cert_not_after) {
         let line = match t.duration_since(SystemTime::now()) {
@@ -427,6 +508,48 @@ fn render(header: &str, round: &RoundResult, quiet: bool) -> String {
         let _ = writeln!(out, "{line}");
     }
     out
+}
+
+/// A reflector round's one-way delays and the DSCP check.
+fn one_way_lines(out: &mut String, u: &rl_core::UdpRound) {
+    let signed_ms = |us: i64| {
+        #[allow(clippy::cast_precision_loss)]
+        let v = us as f64 / 1000.0;
+        format!("{v:.3}")
+    };
+    let line = |v: &[i64]| {
+        let mut s = v.to_vec();
+        s.sort_unstable();
+        match (s.first(), s.last()) {
+            (Some(&min), Some(&max)) => format!(
+                "{}/{}/{}",
+                signed_ms(min),
+                signed_ms(s[(s.len() - 1) / 2]),
+                signed_ms(max)
+            ),
+            _ => "-".to_string(),
+        }
+    };
+    let clocks = if u.synced {
+        "both clocks synchronised"
+    } else {
+        "a clock is not synchronised: offset by the clocks' difference"
+    };
+    let _ = writeln!(
+        out,
+        "one-way min/median/max = fwd {} rev {} ms ({clocks})",
+        line(&u.fwd_us),
+        line(&u.rev_us)
+    );
+    let seen = match u.dscp_seen {
+        None if !rl_probe::udp::SETS_DSCP => {
+            "not checked: this system sends 0 whatever is asked".to_string()
+        }
+        None => "not reported by the reflector".to_string(),
+        Some(d) if d == u.dscp_sent => format!("arrived unchanged as {}", dscp_name(d)),
+        Some(d) => format!("REWRITTEN on the way to {}", dscp_name(d)),
+    };
+    let _ = writeln!(out, "dscp {} sent, {seen}", dscp_name(u.dscp_sent));
 }
 
 /// Parse `1s`, `250ms`, `500us` or a bare number of seconds.
@@ -480,6 +603,7 @@ mod tests {
                 payload_size: 56,
             },
             http: None,
+            udp: None,
         };
         let text = render(
             &format!("ICMP lab ({}): 3 samples, 56-byte payload", target.addr),

@@ -97,6 +97,7 @@ pub fn hop_rounds(start: SystemTime, dest: IpAddr, sweeps: &[Sweep]) -> Vec<(u8,
                         payload_size: u16::try_from(rl_path::PAYLOAD_SIZE).unwrap_or(u16::MAX),
                     },
                     http: None,
+                    udp: None,
                 },
             ))
         })

@@ -333,7 +333,9 @@ pub fn build(
                 | EventKind::TraceStopped
                 | EventKind::TraceSkipped
                 | EventKind::SharedHop
-                | EventKind::SharedHopCleared => mine && within,
+                | EventKind::SharedHopCleared
+                | EventKind::DscpRemarked
+                | EventKind::DscpRestored => mine && within,
                 EventKind::ServerStarted | EventKind::ServerStopped => within,
                 // An agent's outage only matters to its own series' incidents;
                 // the timeline is per target, so these stay out.
@@ -344,6 +346,8 @@ pub fn build(
                 | EventKind::AgentClockSkew
                 | EventKind::AgentClockOk
                 | EventKind::AgentRoundsLost
+                | EventKind::ReflectorOverloaded
+                | EventKind::ReflectorOk
                 | EventKind::Unknown => false,
             };
             if keep {

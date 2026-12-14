@@ -51,7 +51,9 @@ fn severity(kind: EventKind) -> u8 {
         | EventKind::AgentRoundsLost
         | EventKind::AsPathChanged
         | EventKind::TraceSkipped
-        | EventKind::SharedHop => 4, // warning
+        | EventKind::SharedHop
+        | EventKind::DscpRemarked
+        | EventKind::ReflectorOverloaded => 4, // warning
         EventKind::AlertCleared
         | EventKind::IpChanged
         | EventKind::AgentConnected
@@ -59,7 +61,9 @@ fn severity(kind: EventKind) -> u8 {
         | EventKind::RouteChanged
         | EventKind::TraceStarted
         | EventKind::TraceStopped
-        | EventKind::SharedHopCleared => 5, // notice
+        | EventKind::SharedHopCleared
+        | EventKind::DscpRestored
+        | EventKind::ReflectorOk => 5, // notice
         EventKind::ServerStarted
         | EventKind::ServerStopped
         | EventKind::AgentEnrolled

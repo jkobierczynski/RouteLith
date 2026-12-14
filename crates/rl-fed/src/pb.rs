@@ -223,6 +223,9 @@ pub struct Round {
     /// round.
     #[prost(message, optional, tag = "14")]
     pub sweep: ::core::option::Option<TraceSweep>,
+    /// UDP reflector targets: the one-way delays and the DSCP seen.
+    #[prost(message, optional, tag = "15")]
+    pub udp: ::core::option::Option<UdpSummary>,
 }
 /// One sweep: the answer at each TTL, TTL 1 first.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -297,6 +300,23 @@ pub struct HttpSummary {
     pub total_us: ::core::option::Option<u32>,
     #[prost(int64, optional, tag = "5")]
     pub cert_not_after_s: ::core::option::Option<i64>,
+}
+/// A UDP reflector round's one-way delays in microseconds, in reply order;
+/// negative when the two clocks disagree.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UdpSummary {
+    #[prost(sint64, repeated, tag = "1")]
+    pub fwd_us: ::prost::alloc::vec::Vec<i64>,
+    #[prost(sint64, repeated, tag = "2")]
+    pub rev_us: ::prost::alloc::vec::Vec<i64>,
+    /// Both clocks said they were synchronised.
+    #[prost(bool, tag = "3")]
+    pub synced: bool,
+    #[prost(uint32, tag = "4")]
+    pub dscp_sent: u32,
+    /// The DSCP the test packets arrived with, if the reflector could tell.
+    #[prost(uint32, optional, tag = "5")]
+    pub dscp_seen: ::core::option::Option<u32>,
 }
 /// Run an on_alert trace of the snapshot (§21.9 P12) for `for_ms` from now,
 /// or stop it now with 0. The server renews it every minute while it should

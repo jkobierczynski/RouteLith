@@ -18,8 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::alerting::Alerting;
 use clap::Args;
 use rl_core::config::{self, Config, Family, ProbeConfig};
+use rl_probe::reflector::ReflectorStats;
 use rl_probe::{
-    DnsProbe, HttpProbe, IcmpConfig, IcmpProbe, Probe, ProbeError, RateLimiter, TcpConfig, TcpProbe,
+    DnsProbe, HttpProbe, IcmpConfig, IcmpProbe, Probe, ProbeError, RateLimiter, TcpConfig,
+    TcpProbe, UdpProbe,
 };
 use rl_sched::{Completed, FailCause, Job, Outcome, Sink, Snapshot, Stats};
 use rl_store::{
@@ -197,6 +199,14 @@ pub(crate) async fn serve(
         eprintln!("routelith server: cannot record series steps: {e}");
         return ExitCode::from(2);
     }
+    // UDP reflector targets: the one-way delay series (§21.11 H6).
+    let one_way = match one_way_series(&mut writer, &plans, &ids) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("routelith server: cannot register one-way delay series: {e}");
+            return ExitCode::from(2);
+        }
+    };
     // Traces: per TTL a hop series, and one series id for the raw sweeps.
     let trace_keys: Vec<SeriesKey> = traces.iter().flat_map(TracePlan::keys).collect();
     let trace_ids = match writer.register(&trace_keys) {
@@ -297,6 +307,17 @@ pub(crate) async fn serve(
         };
         plan_probes.push(probe);
     }
+    // The reflector (§21.11 H5): bind now, so a port in use stops start-up.
+    let reflector = match &cfg.reflector {
+        None => None,
+        Some(r) => match rl_probe::reflector::bind(r) {
+            Ok(socks) => Some((socks, r.clone(), Arc::new(ReflectorStats::default()))),
+            Err(e) => {
+                eprintln!("routelith server: {e}");
+                return ExitCode::from(2);
+            }
+        },
+    };
     // The HTTP side: bind now, so a port in use stops start-up.
     let ui = match cfg.server.listen_ui {
         None => None,
@@ -478,7 +499,7 @@ pub(crate) async fn serve(
                 reader,
                 data_dir: cfg.server.data_dir.clone(),
                 host: host.clone(),
-                series: series_infos(&plans, &ids),
+                series: series_infos(&plans, &ids, &one_way),
                 latest: latest.clone(),
                 vantage: cfg.server.vantage.clone(),
                 started: Instant::now(),
@@ -487,6 +508,7 @@ pub(crate) async fn serve(
                     store_stats.clone(),
                     output_stats.clone(),
                     agents.as_ref().map(|l| l.board.clone()),
+                    reflector.as_ref().map(|(_, _, s)| s.clone()),
                 )),
                 agents: agents
                     .as_ref()
@@ -548,6 +570,7 @@ pub(crate) async fn serve(
                 traces: trace_log,
                 paths: path_watch,
                 hops: hop_ids,
+                one_way,
             },
             &rx,
             &store_latest,
@@ -563,6 +586,7 @@ pub(crate) async fn serve(
     let agent_feed = tokio::spawn(feed_agent_rounds(agent_rounds_rx, remote_tx));
     let event_tx = tx.clone();
     let hop_tx = tx.clone();
+    let reflector_tx = tx.clone();
     let sweep_tx = tx.clone();
     let sweeps: rl_sched::SweepSink = Arc::new(move |series, s| {
         sweep_tx
@@ -684,6 +708,24 @@ pub(crate) async fn serve(
             let _ = stop.wait_for(|s| *s).await;
         }))
     });
+    let reflector = reflector.map(|(socks, rcfg, rstats)| {
+        let tx = reflector_tx;
+        crate::reflect::spawn(
+            socks,
+            rcfg,
+            rstats,
+            stop_rx.clone(),
+            cfg.server.vantage.clone(),
+            move |e| {
+                if tx.try_send(Input::Event(e.clone())).is_err() {
+                    eprintln!(
+                        "routelith server: event: {} (not logged: queue full)",
+                        e.message
+                    );
+                }
+            },
+        )
+    });
     let agents = agents.map(|mut l| {
         eprintln!(
             "routelith server: agents connect to {} (CA fingerprint SHA-256 {}); \
@@ -788,6 +830,10 @@ pub(crate) async fn serve(
         events.abort();
     }
     agent_feed.abort();
+    // Its overload watcher holds a store sender.
+    if let Some(r) = reflector {
+        let _ = r.await;
+    }
     if let Some(t) = asn_refresh {
         t.abort();
     }
@@ -905,6 +951,7 @@ pub(crate) fn make_probe(
         ProbeConfig::Http(h) => {
             Arc::new(HttpProbe::new(h.clone())?.with_rate_limiter(limiter.clone()))
         }
+        ProbeConfig::Udp(u) => Arc::new(UdpProbe::new(*u)?.with_rate_limiter(limiter.clone())),
     })
 }
 
@@ -1021,6 +1068,8 @@ enum Input {
         series: u64,
         round: StoredRound,
         latest: LatestRound,
+        /// A UDP reflector target's one-way delays and DSCP.
+        udp: Option<rl_core::UdpRound>,
     },
     Synced(tokio::sync::oneshot::Sender<Result<(), String>>),
     /// An event about an agent (§21.7 G10), for the event log.
@@ -1040,6 +1089,8 @@ struct Store {
     paths: crate::pathwatch::PathWatch,
     /// Hop series: stored like any series, but no target alerts.
     hops: std::collections::HashSet<u64>,
+    /// UDP reflector targets' one-way delay series, by the target's series.
+    one_way: HashMap<u64, crate::oneway::OneWay>,
 }
 
 /// One target and family to trace from one vantage.
@@ -1200,6 +1251,7 @@ fn trace_info(t: &TracePlan, ids: &[u64]) -> rl_web::TraceInfo {
                 url: None,
                 step_ms: ms(t.cfg.step),
                 pings: u16::try_from(t.cfg.sweeps_per_step()).unwrap_or(u16::MAX),
+                one_way: Vec::new(),
             })
             .collect(),
     }
@@ -1441,11 +1493,27 @@ async fn feed_agent_rounds(
                     }
                 };
                 let latest = remote_latest(&round, r.http.as_ref());
+                let udp = match r
+                    .udp
+                    .as_ref()
+                    .map(rl_fed::assign::udp_from_wire)
+                    .transpose()
+                {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!(
+                            "routelith server: agent {}: series {}: invalid one-way delays: {e}",
+                            batch.agent, r.series_id
+                        );
+                        None
+                    }
+                };
                 if tx
                     .send(Input::Remote {
                         series: r.series_id,
                         round,
                         latest,
+                        udp,
                     })
                     .is_err()
                 {
@@ -1465,7 +1533,7 @@ async fn feed_agent_rounds(
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     to_ms(SystemTime::now())
 }
 
@@ -1605,21 +1673,43 @@ fn store_rounds(
                     Err(e) => return Err(e),
                 }
             }
-            Ok(input) => match append(&mut st.writer, input) {
-                (series, Ok((Appended::Stored, _, _))) if st.hops.contains(&series) => {}
-                (series, Ok((Appended::Stored, newest, r))) => {
+            Ok(input) => match (udp_input(&input), append(&mut st.writer, input)) {
+                (_, (series, Ok((Appended::Stored, _, _)))) if st.hops.contains(&series) => {}
+                (udp, (series, Ok((Appended::Stored, newest, r)))) => {
                     latest.record(series, newest);
                     alerting.round(series, &r);
+                    if let (Some(u), Some(ow)) = (udp, st.one_way.get_mut(&series)) {
+                        if let Some(e) = ow.dscp(series, r.ts_ms, &u) {
+                            alerting.event(e);
+                        }
+                        if let Some((fwd, rev)) = crate::oneway::OneWay::rounds(r.ts_ms, &u) {
+                            for (id, child) in [(ow.fwd, fwd), (ow.rev, rev)] {
+                                match st.writer.append(id, child) {
+                                    Ok(_) => {}
+                                    Err(rl_store::StoreError::InvalidRound(msg)) => {
+                                        *rejected += 1;
+                                        if last_invalid.as_deref() != Some(msg) {
+                                            eprintln!(
+                                                "routelith server: store: series {id}: invalid one-way round: {msg}"
+                                            );
+                                            last_invalid = Some(msg.to_string());
+                                        }
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
                 }
-                (_, Ok((Appended::Late, _, _))) => *late += 1,
-                (series, Err(rl_store::StoreError::InvalidRound(msg))) => {
+                (_, (_, Ok((Appended::Late, _, _)))) => *late += 1,
+                (_, (series, Err(rl_store::StoreError::InvalidRound(msg)))) => {
                     *rejected += 1;
                     if last_invalid.as_deref() != Some(msg) {
                         eprintln!("routelith server: store: series {series}: invalid round: {msg}");
                         last_invalid = Some(msg.to_string());
                     }
                 }
-                (_, Err(e)) => return Err(e),
+                (_, (_, Err(e))) => return Err(e),
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -1645,6 +1735,23 @@ fn store_rounds(
     }
 }
 
+/// The one-way delays and DSCP an input round carries.
+fn udp_input(input: &Input) -> Option<rl_core::UdpRound> {
+    match input {
+        Input::Local(c) => udp_of(c).cloned(),
+        Input::Remote { udp, .. } => udp.clone(),
+        _ => None,
+    }
+}
+
+/// A UDP reflector round's one-way delays and DSCP.
+pub(crate) fn udp_of(c: &Completed) -> Option<&rl_core::UdpRound> {
+    match &c.outcome {
+        Outcome::Measured(m) => m.udp.as_ref(),
+        Outcome::Failed { .. } => None,
+    }
+}
+
 /// Append one input round. Returns its series and, when it was taken,
 /// how, with the newest-round summary and the round for the alerts.
 fn append(
@@ -1666,6 +1773,7 @@ fn append(
             series,
             round,
             latest,
+            ..
         } => (series, Ok((round, latest))),
         Input::Synced(_) | Input::Event(_) | Input::Sweep { .. } => {
             unreachable!("store_rounds handles sync requests and events itself")
@@ -1688,16 +1796,43 @@ struct StoreCounters {
 }
 
 /// The API's view of the series.
-fn series_infos(plans: &[SeriesPlan], ids: &[u64]) -> Vec<SeriesInfo> {
+fn series_infos(
+    plans: &[SeriesPlan],
+    ids: &[u64],
+    one_way: &HashMap<u64, crate::oneway::OneWay>,
+) -> Vec<SeriesInfo> {
     plans
         .iter()
         .zip(ids)
         .map(|(p, &id)| {
+            let step_ms = u64::try_from(p.schedule.step.as_millis()).unwrap_or(u64::MAX);
+            let child = |id: u64, suffix: &str| SeriesInfo {
+                id,
+                key: SeriesKey::new(
+                    &p.vantage,
+                    &format!("{}{suffix}", p.target),
+                    p.family.as_str(),
+                ),
+                group: p.group.clone(),
+                probe: "udp".to_string(),
+                host: p.host.clone(),
+                url: None,
+                step_ms,
+                pings: p.schedule.pings,
+                one_way: Vec::new(),
+            };
+            let one_way = one_way.get(&id).map_or_else(Vec::new, |o| {
+                vec![
+                    child(o.fwd, crate::oneway::FWD),
+                    child(o.rev, crate::oneway::REV),
+                ]
+            });
             let (probe, url) = match &p.probe {
                 ProbeConfig::Icmp { .. } => ("icmp", None),
                 ProbeConfig::Tcp { .. } => ("tcp", None),
                 ProbeConfig::Dns(_) => ("dns", None),
                 ProbeConfig::Http(h) => ("http", Some(h.url.clone())),
+                ProbeConfig::Udp(_) => ("udp", None),
             };
             SeriesInfo {
                 id,
@@ -1706,11 +1841,49 @@ fn series_infos(plans: &[SeriesPlan], ids: &[u64]) -> Vec<SeriesInfo> {
                 probe: probe.to_string(),
                 host: p.host.clone(),
                 url,
-                step_ms: u64::try_from(p.schedule.step.as_millis()).unwrap_or(u64::MAX),
+                step_ms,
                 pings: p.schedule.pings,
+                one_way,
             }
         })
         .collect()
+}
+
+/// Register the `#fwd` and `#rev` series of each UDP reflector target,
+/// with its step. Returns them by the target's series.
+fn one_way_series(
+    writer: &mut Writer,
+    plans: &[SeriesPlan],
+    ids: &[u64],
+) -> Result<HashMap<u64, crate::oneway::OneWay>, rl_store::StoreError> {
+    let reflected: Vec<(&SeriesPlan, u64)> = plans
+        .iter()
+        .zip(ids)
+        .filter(|(p, _)| {
+            matches!(&p.probe, ProbeConfig::Udp(u) if u.mode == rl_core::config::UdpMode::Reflector)
+        })
+        .map(|(p, &id)| (p, id))
+        .collect();
+    let keys: Vec<SeriesKey> = reflected
+        .iter()
+        .flat_map(|(p, _)| {
+            [crate::oneway::FWD, crate::oneway::REV]
+                .map(|s| SeriesKey::new(&p.vantage, &format!("{}{s}", p.target), p.family.as_str()))
+        })
+        .collect();
+    let child_ids = writer.register(&keys)?;
+    let mut steps = Vec::with_capacity(child_ids.len());
+    let mut out = HashMap::new();
+    for ((p, id), pair) in reflected.iter().zip(child_ids.chunks_exact(2)) {
+        let ms = u64::try_from(p.schedule.step.as_millis()).unwrap_or(u64::MAX);
+        steps.extend([(pair[0], ms), (pair[1], ms)]);
+        out.insert(
+            *id,
+            crate::oneway::OneWay::new(pair[0], pair[1], &p.vantage, &p.target, p.family.as_str()),
+        );
+    }
+    writer.set_steps(&steps)?;
+    Ok(out)
 }
 
 /// The `p`th percentile (0 to 100) of an ascending slice by nearest rank:
@@ -1807,6 +1980,7 @@ fn extra_metrics(
     store: Arc<Mutex<StoreCounters>>,
     outputs: Vec<Arc<rl_out::OutputStats>>,
     agents: Option<Arc<rl_fed::status::Board>>,
+    reflector: Option<Arc<ReflectorStats>>,
 ) -> rl_web::ExtraMetrics {
     Arc::new(move |m: &mut MetricsWriter| {
         let s = stats.snapshot(false);
@@ -1905,7 +2079,33 @@ fn extra_metrics(
         if let Some(board) = &agents {
             agent_metrics(m, &board.snapshot());
         }
+        if let Some(r) = &reflector {
+            reflector_metrics(m, r);
+        }
     })
+}
+
+/// What the reflector did with the test packets it got (§21.11 H5).
+pub(crate) fn reflector_metrics(m: &mut MetricsWriter, r: &ReflectorStats) {
+    let name = "routelith_reflector_packets_total";
+    m.family(
+        name,
+        "counter",
+        "Test packets the TWAMP-Light reflector got, by what it did with them.",
+    );
+    for (result, v) in [
+        ("answered", &r.answered),
+        ("rate_limited", &r.rate_limited),
+        ("denied", &r.denied),
+        ("malformed", &r.malformed),
+    ] {
+        #[allow(clippy::cast_precision_loss)]
+        m.sample(
+            name,
+            &[("result", result)],
+            v.load(std::sync::atomic::Ordering::Relaxed) as f64,
+        );
+    }
 }
 
 /// Per-agent gauges (§21.7 G10, G12), labelled with the agent's name.
@@ -2358,6 +2558,7 @@ mod tests {
                 phases: vec![phase(10, 50), None, phase(30, 70), phase(20, 60)],
                 cert_not_after: Some(UNIX_EPOCH + Duration::from_millis(1_900_000_000_500)),
             }),
+            udp: None,
         };
         let c = Completed {
             series: 1,
@@ -2454,6 +2655,7 @@ mod tests {
                         Arc::default(),
                     ),
                     hops: Default::default(),
+                    one_way: HashMap::new(),
                 },
                 &rx,
                 &latest,

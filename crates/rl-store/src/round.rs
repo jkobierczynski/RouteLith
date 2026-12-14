@@ -7,6 +7,10 @@ use rl_core::{RoundResult, Sample, SampleError, TimingBackend};
 
 /// Flag: the wall clock stepped (NTP step, sleep/resume) near this round.
 pub const FLAG_CLOCK_STEP: u8 = 0x01;
+/// Flag: a one-way delay round (`#fwd`, `#rev`) measured while one of
+/// the two clocks was not synchronised, so its values may be off by the
+/// clocks' difference (§21.11 H6).
+pub const FLAG_UNSYNCED: u8 = 0x02;
 
 /// Counts of failed samples by cause. All of them also count as loss.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -146,6 +150,7 @@ mod tests {
                 payload_size: 56,
             },
             http: None,
+            udp: None,
         };
         let s = StoredRound::from_result(&r, 0).unwrap();
         assert_eq!(s.ts_ms, 300_000);

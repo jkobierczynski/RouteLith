@@ -8,6 +8,12 @@
 //! trace_max_pps = 25 # optional; 25 on Windows, 100 elsewhere
 //! spool_max_mb   = 512   # optional bounds on the spool (§21.7 G8)
 //! spool_max_days = 30
+//!
+//! [reflector]             # optional: a TWAMP-Light reflector (§21.11 H5)
+//! listen = ["0.0.0.0:862", "[::]:862"]
+//! max_pps = 1000          # optional
+//! per_source_pps = 100    # optional
+//! allow = ["192.0.2.0/24"] # optional; empty answers everyone
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -31,6 +37,8 @@ pub struct AgentConfig {
     pub spool: crate::spool::Limits,
     /// What this agent agrees to measure (§21.7 G6); empty allows all.
     pub allow: crate::allow::AllowList,
+    /// A TWAMP-Light reflector others measure against (§21.11 H5).
+    pub reflector: Option<rl_core::config::ReflectorConfig>,
 }
 
 /// Default `max_pps`, as for the server.
@@ -47,6 +55,24 @@ struct Raw {
     spool_max_days: Option<i64>,
     #[serde(default)]
     allow: Vec<String>,
+    reflector: Option<RawReflector>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReflector {
+    listen: OneOrMany,
+    max_pps: Option<i64>,
+    per_source_pps: Option<i64>,
+    #[serde(default)]
+    allow: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
 }
 
 impl AgentConfig {
@@ -88,6 +114,24 @@ impl AgentConfig {
             }
             spool.max_age_ms = days * 86_400_000;
         }
+        let reflector = match raw.reflector {
+            None => None,
+            Some(r) => {
+                let listen = match r.listen {
+                    OneOrMany::One(a) => vec![a],
+                    OneOrMany::Many(v) => v,
+                };
+                Some(
+                    rl_core::config::ReflectorConfig::from_parts(
+                        &listen,
+                        r.max_pps,
+                        r.per_source_pps,
+                        &r.allow,
+                    )
+                    .map_err(|e| FedError::Invalid(format!("[reflector]: {e}")))?,
+                )
+            }
+        };
         Ok(AgentConfig {
             server: ServerAddr::parse(&raw.server)?,
             data_dir: PathBuf::from(raw.data_dir),
@@ -95,6 +139,7 @@ impl AgentConfig {
             trace_max_pps,
             spool,
             allow: crate::allow::AllowList::parse(&raw.allow)?,
+            reflector,
         })
     }
 
@@ -128,6 +173,32 @@ mod tests {
             AgentConfig::parse("server = \"x\"\ndata_dir = \"d\"\nallow = [\"10.0.0.0/40\"]\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_reflector() {
+        let c = AgentConfig::parse(
+            "server = \"x\"\ndata_dir = \"d\"\n[reflector]\nlisten = \"0.0.0.0\"\nmax_pps = 50\n",
+        )
+        .unwrap();
+        let r = c.reflector.unwrap();
+        assert_eq!(r.listen, ["0.0.0.0:862".parse().unwrap()]);
+        assert_eq!((r.max_pps, r.per_source_pps), (50, 50));
+        let c = AgentConfig::parse(
+            "server = \"x\"\ndata_dir = \"d\"\n[reflector]\nlisten = [\"[::]:8620\", \"0.0.0.0:8620\"]\nallow = [\"10.0.0.0/8\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.reflector.unwrap().listen.len(), 2);
+        for bad in [
+            "[reflector]\n",
+            "[reflector]\nlisten = \"nowhere\"\n",
+            "[reflector]\nlisten = \"0.0.0.0\"\nmax_pps = 0\n",
+            "[reflector]\nlisten = \"0.0.0.0\"\nallow = [\"10.0.0.0/33\"]\n",
+            "[reflector]\nlisten = \"0.0.0.0\"\nport = 1\n",
+        ] {
+            let src = format!("server = \"x\"\ndata_dir = \"d\"\n{bad}");
+            assert!(AgentConfig::parse(&src).is_err(), "{bad}");
+        }
     }
 
     #[test]

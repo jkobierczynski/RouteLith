@@ -24,6 +24,7 @@ rustls-pki-types.workspace = true
 tokio-rustls.workspace = true
 rl-core.workspace = true
 rl-sys.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

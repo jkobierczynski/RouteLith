@@ -9,3 +9,10 @@ data_dir = "/var/lib/routelith-agent"  # identity (key, certificate, server CA) 
 # trace_max_pps = 100                  # trace probes per second (default 25 on Windows)
 # spool_max_mb   = 512                 # rounds kept while the server is unreachable:
 # spool_max_days = 30                  # beyond either bound the oldest are dropped
+
+# A TWAMP-Light reflector others measure against (off unless listed).
+# [reflector]
+# listen = ["0.0.0.0:862", "[::]:862"]
+# max_pps = 1000
+# per_source_pps = 100
+# allow = ["192.0.2.0/24"]

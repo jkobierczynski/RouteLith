@@ -150,6 +150,7 @@ impl HttpProbe {
                 phases,
                 cert_not_after: cert.map(|(_, t)| t),
             }),
+            udp: None,
         }
     }
 }

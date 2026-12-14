@@ -137,6 +137,7 @@ impl DnsProbe {
                 payload_size: 0,
             },
             http: None,
+            udp: None,
         }
     }
 }

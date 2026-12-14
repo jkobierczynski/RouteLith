@@ -1,7 +1,8 @@
 //! The Probe trait and its ICMP, TCP, UDP, DNS and HTTP implementations.
 //!
-//! ICMP (Linux ping sockets, the Windows ICMP API), TCP connect time, DNS
-//! queries and HTTP(S) requests so far.
+//! ICMP (Linux ping sockets, the Windows ICMP API), TCP connect time, UDP
+//! (TWAMP-Light, echo, port unreachable), DNS queries and HTTP(S)
+//! requests; and the TWAMP-Light reflector others measure against.
 #![forbid(unsafe_code)]
 
 pub mod calibration;
@@ -10,7 +11,10 @@ pub mod http;
 pub mod icmp;
 pub mod packet;
 pub mod rate;
+pub mod reflector;
 pub mod tcp;
+pub mod twamp;
+pub mod udp;
 mod x509;
 
 use std::future::Future;
@@ -24,6 +28,7 @@ pub use http::HttpProbe;
 pub use icmp::{IcmpConfig, IcmpProbe, check_permission};
 pub use rate::RateLimiter;
 pub use tcp::{TcpConfig, TcpProbe};
+pub use udp::UdpProbe;
 
 /// A boxed, `Send` future, so `Probe` stays object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -36,6 +41,7 @@ pub enum ProbeKind {
     Tcp,
     Dns,
     Http,
+    Udp,
 }
 
 /// One measurement method (architecture doc §4.1).
