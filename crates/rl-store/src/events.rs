@@ -77,6 +77,9 @@ pub enum EventKind {
     ReflectorOverloaded,
     /// A minute without such drops; `since` is when they started.
     ReflectorOk,
+    /// Where mesh peers measure an agent's reflector changed (§9.4); the
+    /// vantage is the agent, `from` and `to` the places.
+    MeshPeerMoved,
     /// A kind written by a newer version.
     #[serde(other)]
     Unknown,
@@ -108,6 +111,7 @@ impl EventKind {
             EventKind::DscpRestored => "dscp_restored",
             EventKind::ReflectorOverloaded => "reflector_overloaded",
             EventKind::ReflectorOk => "reflector_ok",
+            EventKind::MeshPeerMoved => "mesh_peer_moved",
             EventKind::Unknown => "unknown",
         }
     }

@@ -410,10 +410,12 @@
   async function showOverview(gen) {
     crumbs.replaceChildren(el("span", { text: "Overview" }));
     document.title = "Routelith";
-    const vantages = [...new Set(series.map((s) => s.vantage))].sort();
+    // Mesh pairs (§9.4) get a matrix of their own below.
+    const targets = series.filter((s) => !s.mesh);
+    const vantages = [...new Set(targets.map((s) => s.vantage))].sort();
     // One row per target and family, one column per vantage.
     const rows = new Map();
-    for (const s of series) {
+    for (const s of targets) {
       const key = s.group + "\u0000" + s.target + "\u0000" + s.family;
       if (!rows.has(key)) rows.set(key, { group: s.group, target: s.target, family: s.family, probe: s.probe, cells: {} });
       rows.get(key).cells[s.vantage] = s;
@@ -481,7 +483,8 @@
       agentLine,
       alertPanel,
       lossLegend(),
-      el("div", { class: "scroll" }, table),
+      targets.length ? el("div", { class: "scroll" }, table) : "",
+      ...meshMatrices(series, cells),
       reports
     );
 
@@ -538,6 +541,74 @@
       }
     }
     poll(gen, refresh, OVERVIEW_REFRESH_MS);
+  }
+
+  // Each mesh (§9.4) as a vantage × vantage matrix: a row per agent that
+  // measures, a column per agent measured. Cells join `cells`, so the
+  // overview's refresh fills them like any other.
+  function meshMatrices(list, cells) {
+    const meshes = new Map();
+    for (const s of list) {
+      if (!s.mesh) continue;
+      if (!meshes.has(s.mesh.name)) meshes.set(s.mesh.name, { agents: new Set(), pairs: new Map(), family: s.family, group: s.group });
+      const m = meshes.get(s.mesh.name);
+      m.agents.add(s.vantage);
+      m.agents.add(s.mesh.peer);
+      m.pairs.set(s.vantage + "\u0000" + s.mesh.peer, s);
+    }
+    const out = [];
+    for (const name of [...meshes.keys()].sort()) {
+      const m = meshes.get(name);
+      const agents = [...m.agents].sort();
+      const tbody = el("tbody");
+      for (const from of agents) {
+        const tr = el("tr", {}, el("th", { scope: "row", text: from }));
+        for (const to of agents) {
+          const s = m.pairs.get(from + "\u0000" + to);
+          if (!s) {
+            tr.append(el("td", { class: "cell self", text: from === to ? "—" : "" }));
+            continue;
+          }
+          const span = el("span", { class: "v", text: "…" });
+          cells.set(s.id, { span, step_s: s.step_s });
+          tr.append(
+            el(
+              "td",
+              { class: "cell" },
+              el("a", { href: targetHref(s.target), title: from + " to " + to }, span)
+            )
+          );
+        }
+        tbody.append(tr);
+      }
+      const table = el(
+        "table",
+        { class: "matrix mesh" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", { text: "From \\ to" }),
+            ...agents.map((a) => el("th", { class: "cell", text: a }))
+          )
+        ),
+        tbody
+      );
+      out.push(
+        el(
+          "h2",
+          { class: "mesh-title" },
+          "Mesh " + name,
+          el("span", { class: "badge", text: m.family }),
+          el("span", { class: "badge", text: "udp" })
+        ),
+        el("p", { class: "muted", text: "Group " + m.group + ". Each row measures the reflectors of the others: round trip median, coloured by loss." }),
+        el("div", { class: "scroll" }, table)
+      );
+    }
+    return out;
   }
 
   // An agent's state in a few words, and as a class for its dot.

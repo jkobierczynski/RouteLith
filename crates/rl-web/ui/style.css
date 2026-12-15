@@ -168,6 +168,10 @@ table.matrix { border-collapse: collapse; min-width: 100%; }
   color: var(--muted);
 }
 .matrix td.cell { text-align: right; font-variant-numeric: tabular-nums; }
+/* Mesh matrices (§9.4): a row per agent that measures. */
+.matrix td.cell.self { color: var(--muted); padding-right: 40px; }
+.matrix.mesh td.cell a { color: inherit; text-decoration: none; }
+h2.mesh-title { margin-top: 28px; }
 .matrix td.cell span.v {
   display: inline-block;
   min-width: 84px;

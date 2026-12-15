@@ -65,6 +65,18 @@ message Hello {
   // "trace_on_alert" for one that runs on_alert traces when told (P12).
   // The server does not assign it the rest.
   repeated string capabilities = 5;
+  // The agent's TWAMP-Light reflector, if it runs one (§21.11 H5): mesh
+  // peers (§9.4) measure against it.
+  ReflectorInfo reflector = 6;
+}
+
+// Where an agent's reflector can be reached.
+message ReflectorInfo {
+  // The port it listens on (the first `listen` entry's).
+  uint32 port = 1;
+  // `reflector.advertise` from agent.toml: "host", "host:port" or
+  // "[v6]:port"; empty to use the address the server sees it connect from.
+  string advertise = 2;
 }
 
 message ServerMessage {

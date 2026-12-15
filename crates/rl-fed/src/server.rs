@@ -48,6 +48,10 @@ pub struct ServerOptions {
     pub clock_every: Duration,
     /// How long an agent may be gone before that is an event (G11).
     pub down_after: Duration,
+    /// How long mesh changes settle before agents get new snapshots
+    /// (§9.4), so that agents reconnecting together after a server restart
+    /// cause one new snapshot each, not one per peer.
+    pub mesh_settle: Duration,
 }
 
 /// An agent's health snapshot (rl_store::HealthSample as JSON).
@@ -82,6 +86,7 @@ impl ServerOptions {
             health: None,
             clock_every: Duration::from_secs(30),
             down_after: Duration::from_secs(60),
+            mesh_settle: Duration::from_secs(2),
         }
     }
 }
@@ -136,6 +141,13 @@ pub enum AgentEvent {
     ClockOk { name: String, offset_ms: f64 },
     /// Rounds it measured that never arrived: its spool dropped them.
     RoundsLost { name: String, rounds: u64 },
+    /// Where mesh peers measure its reflector changed (§9.4): it moved,
+    /// started or stopped running a reflector, or was revoked.
+    MeshMoved {
+        name: String,
+        from: String,
+        to: String,
+    },
 }
 
 impl AgentEvent {
@@ -150,6 +162,7 @@ impl AgentEvent {
                 | AgentEvent::ClockSkewed { .. }
                 | AgentEvent::ClockOk { .. }
                 | AgentEvent::RoundsLost { .. }
+                | AgentEvent::MeshMoved { .. }
         )
     }
 
@@ -167,7 +180,8 @@ impl AgentEvent {
             | AgentEvent::Revoked { name }
             | AgentEvent::ClockSkewed { name, .. }
             | AgentEvent::ClockOk { name, .. }
-            | AgentEvent::RoundsLost { name, .. } => Some(name),
+            | AgentEvent::RoundsLost { name, .. }
+            | AgentEvent::MeshMoved { name, .. } => Some(name),
         }
     }
 }
@@ -232,6 +246,9 @@ impl std::fmt::Display for AgentEvent {
                 f,
                 "agent {name}: {rounds} round(s) were lost (its spool was full or they were too old)"
             ),
+            AgentEvent::MeshMoved { name, to, .. } => {
+                write!(f, "agent {name}: mesh peers now measure it at {to}")
+            }
         }
     }
 }
@@ -354,6 +371,10 @@ pub async fn bind(opts: ServerOptions) -> Result<AgentListener, FedError> {
 
     let (seen, seen_note) = Seen::load(&opts.data_dir);
     let board = Arc::new(Board::default());
+    let mesh_changed = Arc::new(tokio::sync::Notify::new());
+    let assignments = opts.assignments.clone();
+    let settle = opts.mesh_settle;
+    let control_events = events_tx.clone();
     let svc = Svc {
         board: board.clone(),
         registry: Registry::new(&opts.data_dir),
@@ -363,11 +384,21 @@ pub async fn bind(opts: ServerOptions) -> Result<AgentListener, FedError> {
         opts: Arc::new(opts),
         active: Arc::new(Mutex::new(HashMap::new())),
         next_id: Arc::new(AtomicU64::new(1)),
+        mesh_changed: mesh_changed.clone(),
     };
     let ca_sha256 = svc.ca.fingerprint();
     let control = AgentControl {
         active: svc.active.clone(),
+        assignments: assignments.clone(),
+        events: control_events,
+        mesh_changed: mesh_changed.clone(),
     };
+    let refresher = tokio::spawn(mesh_refresher(
+        svc.active.clone(),
+        assignments,
+        mesh_changed,
+        settle,
+    ));
     let serve = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .http2_keepalive_interval(Some(Duration::from_secs(30)))
@@ -383,7 +414,7 @@ pub async fn bind(opts: ServerOptions) -> Result<AgentListener, FedError> {
         board,
         notes: seen_note.into_iter().collect(),
         control,
-        tasks: vec![accept, serve],
+        tasks: vec![accept, serve, refresher],
     })
 }
 
@@ -446,14 +477,52 @@ impl AsyncWrite for TlsConn {
 /// Where a stream's server messages go.
 type Outbound = mpsc::Sender<Result<ServerMessage, Status>>;
 
-/// Streams by agent name: (stream id, a signal that ends it, its
-/// outbound messages).
-type Active = Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>, Outbound)>>>;
+/// One open agent stream.
+struct Stream {
+    id: u64,
+    /// Ends it.
+    stop: watch::Sender<bool>,
+    out: Outbound,
+    /// What the agent said it can measure.
+    capabilities: Vec<String>,
+    /// The snapshot it was sent last.
+    sent: Arc<Mutex<Sent>>,
+}
+
+/// What a stream's last snapshot held, to make sense of its Applied.
+#[derive(Debug, Default)]
+struct Sent {
+    version: String,
+    assigned: usize,
+    traced: usize,
+    /// Refusals name a trace by its raw series (§21.9 P10).
+    trace_ids: std::collections::HashSet<u64>,
+    /// What the server left out, with why.
+    refused: Vec<(u64, String)>,
+}
+
+impl Sent {
+    fn of(snapshot: &pb::ConfigSnapshot, refused: Vec<(u64, String)>) -> Sent {
+        Sent {
+            version: snapshot.version.clone(),
+            assigned: snapshot.assignments.len(),
+            traced: snapshot.traces.len(),
+            trace_ids: snapshot.traces.iter().map(|t| t.raw_series).collect(),
+            refused,
+        }
+    }
+}
+
+/// Streams by agent name.
+type Active = Arc<Mutex<HashMap<String, Stream>>>;
 
 /// Sends connected agents messages outside the snapshot.
 #[derive(Clone)]
 pub struct AgentControl {
     active: Active,
+    assignments: Arc<Assignments>,
+    events: mpsc::Sender<AgentEvent>,
+    mesh_changed: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for AgentControl {
@@ -472,7 +541,7 @@ impl AgentControl {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(agent)
-            .map(|(_, _, out)| out.clone());
+            .map(|st| st.out.clone());
         out.is_some_and(|out| {
             out.try_send(Ok(ServerMessage {
                 msg: Some(pb::server_message::Msg::TraceRun(pb::TraceRun {
@@ -482,6 +551,80 @@ impl AgentControl {
             }))
             .is_ok()
         })
+    }
+
+    /// `agent` was revoked (in the web UI): its mesh peers stop measuring
+    /// it now, not only once its stream notices (§9.4).
+    pub fn revoked(&self, agent: &str) {
+        mesh_revoked(&self.assignments, &self.events, &self.mesh_changed, agent);
+    }
+}
+
+/// Mark `agent` revoked in the mesh book; if that is news, say so and
+/// have its peers' snapshots made again.
+fn mesh_revoked(
+    assignments: &Assignments,
+    events: &mpsc::Sender<AgentEvent>,
+    changed: &tokio::sync::Notify,
+    agent: &str,
+) {
+    if assignments.book().revoked(agent) {
+        let _ = events.try_send(AgentEvent::MeshMoved {
+            name: agent.to_string(),
+            from: String::new(),
+            to: "nowhere (revoked)".to_string(),
+        });
+        changed.notify_one();
+    }
+}
+
+/// Send each connected agent with mesh pairs a new snapshot when where its
+/// peers are changed, once changes have settled for `settle`.
+async fn mesh_refresher(
+    active: Active,
+    assignments: Arc<Assignments>,
+    changed: Arc<tokio::sync::Notify>,
+    settle: Duration,
+) {
+    loop {
+        changed.notified().await;
+        // Let a burst of reconnects settle into one snapshot each.
+        loop {
+            tokio::select! {
+                () = changed.notified() => {}
+                () = tokio::time::sleep(settle) => break,
+            }
+        }
+        type Meshed = (String, Vec<String>, Outbound, Arc<Mutex<Sent>>);
+        let streams: Vec<Meshed> = active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(name, _)| assignments.has_mesh(name))
+            .map(|(name, st)| {
+                (
+                    name.clone(),
+                    st.capabilities.clone(),
+                    st.out.clone(),
+                    st.sent.clone(),
+                )
+            })
+            .collect();
+        for (name, caps, out, sent) in streams {
+            let (snapshot, refused) = assignments.snapshot_for(&name, &caps);
+            {
+                let mut s = sent.lock().unwrap_or_else(|p| p.into_inner());
+                if s.version == snapshot.version && s.refused == refused {
+                    continue;
+                }
+                *s = Sent::of(&snapshot, refused);
+            }
+            // A full stream is a stuck agent: it gets the snapshot when it
+            // connects again.
+            let _ = out.try_send(Ok(ServerMessage {
+                msg: Some(pb::server_message::Msg::Config(snapshot)),
+            }));
+        }
     }
 }
 
@@ -494,6 +637,7 @@ struct Svc {
     opts: Arc<ServerOptions>,
     active: Active,
     next_id: Arc<AtomicU64>,
+    mesh_changed: Arc<tokio::sync::Notify>,
 }
 
 fn peer<T>(req: &Request<T>) -> Result<PeerInfo, Status> {
@@ -606,6 +750,12 @@ impl Agent for Svc {
                         name: r.name.clone(),
                     });
                 }
+                mesh_revoked(
+                    &self.opts.assignments,
+                    &self.events,
+                    &self.mesh_changed,
+                    &r.name,
+                );
                 return refuse(Status::permission_denied(format!(
                     "agent {} is revoked: enroll again with a new token",
                     r.name
@@ -635,15 +785,17 @@ impl Agent for Svc {
             })),
         };
         out.send(Ok(welcome)).await.map_err(internal)?;
+        // Where mesh peers find this agent's reflector (§9.4).
+        let moved = self.opts.assignments.book().connected(
+            &rec.name,
+            info.addr.ip(),
+            hello.reflector.as_ref(),
+        );
         let (snapshot, server_refused) = self
             .opts
             .assignments
             .snapshot_for(&rec.name, &hello.capabilities);
-        let assigned = snapshot.assignments.len();
-        // Refusals name a trace by its raw series (§21.9 P10).
-        let trace_ids: std::collections::HashSet<u64> =
-            snapshot.traces.iter().map(|t| t.raw_series).collect();
-        let traced = snapshot.traces.len();
+        let sent = Arc::new(Mutex::new(Sent::of(&snapshot, server_refused)));
         out.send(Ok(ServerMessage {
             msg: Some(pb::server_message::Msg::Config(snapshot)),
         }))
@@ -652,13 +804,30 @@ impl Agent for Svc {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        if let Some((_, older, _)) = self
+        if let Some(older) = self
             .active
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(rec.name.clone(), (id, stop_tx, out.clone()))
+            .insert(
+                rec.name.clone(),
+                Stream {
+                    id,
+                    stop: stop_tx,
+                    out: out.clone(),
+                    capabilities: hello.capabilities.clone(),
+                    sent: sent.clone(),
+                },
+            )
         {
-            let _ = older.send(true);
+            let _ = older.stop.send(true);
+        }
+        if let Some(m) = moved {
+            let _ = self.events.try_send(AgentEvent::MeshMoved {
+                name: rec.name.clone(),
+                from: m.from,
+                to: m.to,
+            });
+            self.mesh_changed.notify_one();
         }
         let change = self.board.connected(
             &rec.name,
@@ -689,6 +858,7 @@ impl Agent for Svc {
         let opts = self.opts.clone();
         let seen = self.seen.clone();
         let board = self.board.clone();
+        let mesh_changed = self.mesh_changed.clone();
         tokio::spawn(async move {
             let name = rec.name.clone();
             let mut tick = tokio::time::interval(recheck);
@@ -720,10 +890,19 @@ impl Agent for Svc {
                             }
                         }
                         Ok(Some(AgentMessage { msg: Some(pb::agent_message::Msg::Applied(a)) })) => {
-                            let traces_refused = a.refused.iter().filter(|r| trace_ids.contains(&r.series_id)).count();
-                            let series = assigned.saturating_sub(a.refused.len() - traces_refused);
-                            let traces = traced.saturating_sub(traces_refused);
-                            let mut refused = server_refused.clone();
+                            let (series, traces, mut refused) = {
+                                let s = sent.lock().unwrap_or_else(|p| p.into_inner());
+                                // An Applied for an older snapshot: its newer one follows.
+                                if s.version != a.version {
+                                    continue;
+                                }
+                                let traces_refused = a.refused.iter().filter(|r| s.trace_ids.contains(&r.series_id)).count();
+                                (
+                                    s.assigned.saturating_sub(a.refused.len() - traces_refused),
+                                    s.traced.saturating_sub(traces_refused),
+                                    s.refused.clone(),
+                                )
+                            };
                             refused.extend(a.refused.into_iter().map(|r| (r.series_id, r.reason)));
                             board.refused(&name, refused.clone());
                             let _ = events.try_send(AgentEvent::Configured {
@@ -789,6 +968,9 @@ impl Agent for Svc {
                         if revoked && board.revoked(&name) == Change::Revoked {
                             let _ = events.try_send(AgentEvent::Revoked { name: name.clone() });
                         }
+                        if revoked {
+                            mesh_revoked(&opts.assignments, &events, &mesh_changed, &name);
+                        }
                         if !still_ok {
                             let _ = out.send(Err(Status::permission_denied(format!(
                                 "agent {name} was revoked or enrolled again"
@@ -800,7 +982,7 @@ impl Agent for Svc {
             };
             {
                 let mut a = active.lock().unwrap_or_else(|p| p.into_inner());
-                if a.get(&name).is_some_and(|(i, _, _)| *i == id) {
+                if a.get(&name).is_some_and(|st| st.id == id) {
                     a.remove(&name);
                 }
             }
@@ -900,13 +1082,13 @@ async fn take_rounds(
 
 impl Svc {
     fn kick(&self, name: &str) {
-        if let Some((_, tx, _)) = self
+        if let Some(st) = self
             .active
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(name)
         {
-            let _ = tx.send(true);
+            let _ = st.stop.send(true);
         }
     }
 }

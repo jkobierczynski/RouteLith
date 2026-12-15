@@ -54,6 +54,16 @@ struct SeriesJson<'a> {
     /// A UDP reflector target's one-way delay series.
     #[serde(skip_serializing_if = "Option::is_none")]
     one_way: Option<OneWayJson>,
+    /// A mesh pair (§9.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mesh: Option<MeshJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct MeshJson<'a> {
+    name: &'a str,
+    /// The agent measured; `vantage` measures it.
+    peer: &'a str,
 }
 
 #[derive(Serialize)]
@@ -84,6 +94,7 @@ pub(crate) async fn series(State(s): State<Arc<AppState>>) -> Response {
                 }),
                 _ => None,
             },
+            mesh: i.mesh.as_ref().map(|(name, peer)| MeshJson { name, peer }),
         })
         .collect();
     Json(serde_json::json!({ "series": list })).into_response()
