@@ -63,7 +63,8 @@ fn severity(kind: EventKind) -> u8 {
         | EventKind::TraceStopped
         | EventKind::SharedHopCleared
         | EventKind::DscpRestored
-        | EventKind::ReflectorOk => 5, // notice
+        | EventKind::ReflectorOk
+        | EventKind::MeshPeerMoved => 5, // notice
         EventKind::ServerStarted
         | EventKind::ServerStopped
         | EventKind::AgentEnrolled

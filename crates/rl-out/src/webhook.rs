@@ -421,6 +421,7 @@ pub(crate) fn title(e: &Event) -> String {
         EventKind::DscpRestored => "DSCP kept again",
         EventKind::ReflectorOverloaded => "reflector over its rate",
         EventKind::ReflectorOk => "reflector within its rate",
+        EventKind::MeshPeerMoved => "mesh peer moved",
         EventKind::Unknown => "event",
     };
     let rule = e

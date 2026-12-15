@@ -45,6 +45,7 @@ pub fn event_id(kind: EventKind) -> (u32, Level) {
         EventKind::DscpRestored => (1201, Level::Information),
         EventKind::ReflectorOverloaded => (1202, Level::Warning),
         EventKind::ReflectorOk => (1203, Level::Information),
+        EventKind::MeshPeerMoved => (1204, Level::Information),
         EventKind::Unknown => (3099, Level::Information),
     }
 }

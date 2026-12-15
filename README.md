@@ -548,6 +548,7 @@ vantage:
 | `agent_revoked` | A revoked agent was turned away (once per server run). |
 | `agent_clock_skew`, `agent_clock_ok` | Its clock went beyond 100 ms off, or came back. |
 | `agent_rounds_lost` | Rounds it measured never arrived (its spool was full). |
+| `mesh_peer_moved` | Where mesh peers measure its reflector changed (see [Meshes](#meshes-between-sites)). |
 
 In the web UI, the overview has a column per vantage; an agent's column
 head shows whether it is connected, and a series it refused says so. The
@@ -586,6 +587,55 @@ the UI shows them next to it. For three minutes after the server starts,
 a raised alert is not cleared just because an agent has not reconnected
 yet. A target measured from fewer vantages than the rule needs never
 raises it, and the server says so at start.
+
+## Meshes between sites
+
+A `[[mesh]]` has every agent of a group measure every other one's
+reflector, so a WAN, SD-WAN or OT network between sites is watched in
+both directions without listing a target per pair (§9.4):
+
+```toml
+[[group]]
+name     = "sites"
+vantages = ["genk", "gent", "hasselt"]   # or ["*"]: every enrolled agent
+
+[[mesh]]
+name  = "wan"
+group = "sites"
+probe = "udp"      # TWAMP-Light, the only probe a mesh takes
+dscp  = "af41"     # optional, as for a udp target
+step  = "60s"      # step, pings, spread, timeout, size, alerts: as for a target
+# family = "v6"    # "v4" (the default) or "v6"
+```
+
+Each agent of the mesh needs a `[reflector]` in its `agent.toml`. It
+tells the server where the reflector listens when it connects, and the
+server has the others measure it there, at the address it connects from:
+
+```toml
+[reflector]
+listen    = "0.0.0.0:862"
+advertise = "203.0.113.5:862"   # optional: where peers reach it, if not
+                                # where the server sees it connect from (NAT)
+```
+
+Each ordered pair is a series of the agent that measures, named
+`mesh:<mesh>/<peer>` (with its `#fwd` and `#rev` one-way delays), so a
+mesh of n agents has n × (n − 1) series; a mesh takes at most 50 agents.
+The server's own vantage is never part of a mesh. Pairs follow the
+agents while the server runs: when an agent connects from a new address,
+starts or stops running a reflector, or is revoked, the others get a new
+snapshot within a few seconds, and the event log says so
+(`mesh_peer_moved`, event ID 1204). A pair to an agent that has not
+connected since the server started, runs no reflector or is revoked is
+listed as refused, with why. Agents named later in the group, or
+enrolled later for `"*"`, join after a restart. Each agent's `allow`
+list and its reflector's `allow` still apply: allow the other sites'
+addresses (and `udp`) in both.
+
+The overview draws each mesh as a matrix, a row per agent that measures
+and a column per agent measured; a cell opens the peer's graphs from
+every agent.
 
 ## Running as a service
 

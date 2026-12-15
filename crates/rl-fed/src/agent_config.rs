@@ -14,6 +14,8 @@
 //! max_pps = 1000          # optional
 //! per_source_pps = 100    # optional
 //! allow = ["192.0.2.0/24"] # optional; empty answers everyone
+//! advertise = "203.0.113.5:862" # optional: where mesh peers (§9.4) reach
+//!                               # it, if not where it connects from
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -39,6 +41,10 @@ pub struct AgentConfig {
     pub allow: crate::allow::AllowList,
     /// A TWAMP-Light reflector others measure against (§21.11 H5).
     pub reflector: Option<rl_core::config::ReflectorConfig>,
+    /// Where mesh peers reach that reflector (§9.4): `host`, `host:port`
+    /// or `[v6]:port`. `None` for the address the server sees it connect
+    /// from, at the reflector's own port.
+    pub advertise: Option<String>,
 }
 
 /// Default `max_pps`, as for the server.
@@ -66,6 +72,7 @@ struct RawReflector {
     per_source_pps: Option<i64>,
     #[serde(default)]
     allow: Vec<String>,
+    advertise: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,9 +121,15 @@ impl AgentConfig {
             }
             spool.max_age_ms = days * 86_400_000;
         }
+        let mut advertise = None;
         let reflector = match raw.reflector {
             None => None,
             Some(r) => {
+                if let Some(a) = &r.advertise {
+                    crate::mesh::parse_advertise(a)
+                        .map_err(|e| FedError::Invalid(format!("[reflector]: {e}")))?;
+                    advertise = Some(a.trim().to_string());
+                }
                 let listen = match r.listen {
                     OneOrMany::One(a) => vec![a],
                     OneOrMany::Many(v) => v,
@@ -140,6 +153,7 @@ impl AgentConfig {
             spool,
             allow: crate::allow::AllowList::parse(&raw.allow)?,
             reflector,
+            advertise,
         })
     }
 
@@ -189,12 +203,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.reflector.unwrap().listen.len(), 2);
+        assert_eq!(c.advertise, None);
+        let c = AgentConfig::parse(
+            "server = \"x\"\ndata_dir = \"d\"\n[reflector]\nlisten = \"0.0.0.0\"\nadvertise = \"site.example.org:8620\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.advertise.as_deref(), Some("site.example.org:8620"));
         for bad in [
             "[reflector]\n",
             "[reflector]\nlisten = \"nowhere\"\n",
             "[reflector]\nlisten = \"0.0.0.0\"\nmax_pps = 0\n",
             "[reflector]\nlisten = \"0.0.0.0\"\nallow = [\"10.0.0.0/33\"]\n",
             "[reflector]\nlisten = \"0.0.0.0\"\nport = 1\n",
+            "[reflector]\nlisten = \"0.0.0.0\"\nadvertise = \"x:0\"\n",
         ] {
             let src = format!("server = \"x\"\ndata_dir = \"d\"\n{bad}");
             assert!(AgentConfig::parse(&src).is_err(), "{bad}");

@@ -228,6 +228,8 @@ pub struct Intro {
     /// What it can measure ([`crate::assign::CAPABILITIES`]); empty means
     /// everything.
     pub capabilities: Vec<String>,
+    /// Its reflector, for mesh peers (§9.4).
+    pub reflector: Option<pb::ReflectorInfo>,
 }
 
 /// Open the agent stream: Hello, then wait for Welcome.
@@ -247,6 +249,7 @@ pub async fn connect(
             spool_id: intro.spool_id,
             acked_seq: intro.acked_seq,
             capabilities: intro.capabilities,
+            reflector: intro.reflector,
         })),
     };
     tx.send(hello)
