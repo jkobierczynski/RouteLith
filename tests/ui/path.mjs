@@ -125,6 +125,13 @@ try {
     const hop = (await json("/api/v1/paths")).paths[0].hop_series[0];
     return (await json("/api/v1/series/" + hop + "/data?range=3h")).points.length > 0;
   }, "a hop round", 30000);
+  // And a round of the target's own pings, which the evidence report draws
+  // as the destination's timeline.
+  await waitFor(async () => {
+    const hop = (await json("/api/v1/paths")).paths[0].hop_series;
+    const ping = (await json("/api/v1/series")).series.find((s) => s.target === "loop" && !hop.includes(s.id));
+    return (await json("/api/v1/series/" + ping.id + "/data?range=3h")).points.length > 0;
+  }, "a ping round", 30000);
 
   browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1200, height: 900 }, deviceScaleFactor: 2 });

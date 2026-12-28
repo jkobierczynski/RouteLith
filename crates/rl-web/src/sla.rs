@@ -162,7 +162,7 @@ pub struct Row {
 
 impl Row {
     pub fn coverage(&self) -> Option<f64> {
-        (self.expected > 0).then(|| 100.0 * self.rounds as f64 / self.expected as f64)
+        (self.expected > 0).then_some(100.0 * self.rounds as f64 / self.expected as f64)
     }
 
     pub fn availability(&self) -> Option<f64> {
