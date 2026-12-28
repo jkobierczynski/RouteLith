@@ -75,6 +75,21 @@ pub struct Hello {
     /// The server does not assign it the rest.
     #[prost(string, repeated, tag = "5")]
     pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The agent's TWAMP-Light reflector, if it runs one (§21.11 H5): mesh
+    /// peers (§9.4) measure against it.
+    #[prost(message, optional, tag = "6")]
+    pub reflector: ::core::option::Option<ReflectorInfo>,
+}
+/// Where an agent's reflector can be reached.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReflectorInfo {
+    /// The port it listens on (the first `listen` entry's).
+    #[prost(uint32, tag = "1")]
+    pub port: u32,
+    /// `reflector.advertise` from agent.toml: "host", "host:port" or
+    /// "\[v6\]:port"; empty to use the address the server sees it connect from.
+    #[prost(string, tag = "2")]
+    pub advertise: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerMessage {
@@ -223,7 +238,7 @@ pub struct Round {
     /// round.
     #[prost(message, optional, tag = "14")]
     pub sweep: ::core::option::Option<TraceSweep>,
-    /// UDP reflector targets: the one-way delays and the DSCP seen.
+    /// UDP reflector targets: the one-way delays and the DSCP seen (§21.11 H6).
     #[prost(message, optional, tag = "15")]
     pub udp: ::core::option::Option<UdpSummary>,
 }
@@ -301,9 +316,9 @@ pub struct HttpSummary {
     #[prost(int64, optional, tag = "5")]
     pub cert_not_after_s: ::core::option::Option<i64>,
 }
-/// A UDP reflector round's one-way delays in microseconds, in reply order;
-/// negative when the two clocks disagree.
-#[derive(Clone, PartialEq, ::prost::Message)]
+/// A UDP reflector round's one-way delays in microseconds, in reply order.
+/// They can be negative when the two clocks disagree.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UdpSummary {
     #[prost(sint64, repeated, tag = "1")]
     pub fwd_us: ::prost::alloc::vec::Vec<i64>,

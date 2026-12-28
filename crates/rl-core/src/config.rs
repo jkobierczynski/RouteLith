@@ -105,7 +105,34 @@ pub struct Config {
     pub slas: Vec<Sla>,
     /// The TWAMP-Light reflector of this server, if any (§21.11 H5).
     pub reflector: Option<ReflectorConfig>,
+    /// Agent-to-agent meshes (§9.4), in file order.
+    pub meshes: Vec<MeshConfig>,
 }
+
+/// A `[[mesh]]` table (§9.4): every ordered pair of the agents of `group`
+/// measures the other's TWAMP-Light reflector over UDP. Where a peer's
+/// reflector is comes from the peer when it connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshConfig {
+    pub name: String,
+    /// The `[[group]]` whose `vantages` are the mesh's agents.
+    pub group: String,
+    /// That group's `vantages` as written, without the server's own;
+    /// `"*"` stands for every enrolled agent.
+    pub vantages: Vec<String>,
+    /// `V4` or `V6`.
+    pub family: Family,
+    pub schedule: Schedule,
+    /// A UDP reflector probe; its port is each peer's own.
+    pub probe: ProbeConfig,
+    /// Names of the alert rules that apply to every pair.
+    pub alerts: Vec<String>,
+    /// 1-based line of the table, for messages.
+    pub line: usize,
+}
+
+/// Most agents a mesh may name (2,450 ordered pairs).
+pub const MAX_MESH_AGENTS: usize = 50;
 
 /// A `[[sla]]` table: what its targets must reach each month.
 #[derive(Debug, Clone, PartialEq)]
@@ -869,6 +896,27 @@ struct RawConfig {
     #[serde(default, rename = "sla")]
     slas: Vec<Spanned<RawSla>>,
     reflector: Option<Spanned<RawReflector>>,
+    #[serde(default, rename = "mesh")]
+    meshes: Vec<Spanned<RawMesh>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMesh {
+    name: Spanned<String>,
+    group: Spanned<String>,
+    probe: Option<Spanned<String>>,
+    step: Option<Spanned<String>>,
+    pings: Option<Spanned<i64>>,
+    spread: Option<Spanned<String>>,
+    timeout: Option<Spanned<String>>,
+    size: Option<Spanned<i64>>,
+    family: Option<Spanned<String>>,
+    alerts: Option<Spanned<Vec<String>>>,
+    dscp: Option<Spanned<toml::Value>>,
+    /// Free text for people; not used.
+    #[allow(dead_code)]
+    comment: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1173,6 +1221,13 @@ impl Validator<'_> {
         let mut targets = Vec::new();
         let mut agent_targets = Vec::new();
         let mut group_names: HashMap<String, Range<usize>> = HashMap::new();
+        // Each group's vantages as written, for meshes.
+        let mut group_vantages: HashMap<String, Option<Vec<String>>> = HashMap::new();
+        let meshed: Vec<String> = raw
+            .meshes
+            .iter()
+            .map(|m| m.get_ref().group.get_ref().trim().to_string())
+            .collect();
         let mut target_names: HashMap<String, usize> = HashMap::new();
         // Each target's parent as written, with where it was written.
         let mut parents: Vec<(String, Spanned<String>, bool)> = Vec::new();
@@ -1230,7 +1285,10 @@ impl Validator<'_> {
                     );
                 }
             }
-            if group.targets.is_empty() {
+            group_vantages
+                .entry(gname.clone())
+                .or_insert_with(|| group.vantages.as_ref().map(|_| listed.clone()));
+            if group.targets.is_empty() && !meshed.contains(&gname) {
                 self.warning(&group_span, format!("group {gname:?} has no targets"));
             }
 
@@ -1282,6 +1340,14 @@ impl Validator<'_> {
             None => Some(None),
             Some(r) => self.reflector(r).map(Some),
         };
+        let agents_listen = server.as_ref().is_some_and(|s| s.listen_agents.is_some());
+        let meshes = self.meshes(
+            &raw.meshes,
+            &defaults,
+            &group_vantages,
+            &vantage,
+            agents_listen,
+        );
 
         let server = server?;
         // The trace budget (§21.9 P11): continuous traces in file order up
@@ -1391,7 +1457,187 @@ impl Validator<'_> {
             outputs,
             slas,
             reflector: reflector?,
+            meshes,
         })
+    }
+
+    /// The `[[mesh]]` tables (§9.4). A mesh takes `[defaults]` like a
+    /// group, but not its family or trace settings: its family is its own
+    /// (`v4` unless it says `v6`).
+    fn meshes(
+        &mut self,
+        raw: &[Spanned<RawMesh>],
+        defaults: &Settings,
+        groups: &HashMap<String, Option<Vec<String>>>,
+        own: &str,
+        agents_listen: bool,
+    ) -> Vec<MeshConfig> {
+        let mut out = Vec::new();
+        let mut names: HashMap<String, usize> = HashMap::new();
+        let parent = Settings {
+            family: None,
+            trace: None,
+            trace_interval: None,
+            max_ttl: None,
+            trace_step: None,
+            trace_hold: None,
+            size: None,
+            ..defaults.clone()
+        };
+        for m in raw {
+            let span = m.span();
+            let m = m.get_ref();
+            let errors_before = self.error_count();
+            let name = m.name.get_ref().trim().to_string();
+            if !valid_name(&name) {
+                self.error(&m.name.span(), name_rule("mesh name"));
+            } else if let Some(&line) = names.get(&name) {
+                self.error(
+                    &m.name.span(),
+                    format!("duplicate mesh name {name:?} (first defined on line {line})"),
+                );
+            } else {
+                names.insert(name.clone(), self.position(span.start).0);
+            }
+            if let Some(p) = &m.probe {
+                if p.get_ref().trim() != "udp" {
+                    self.error(
+                        &p.span(),
+                        format!(
+                            "a mesh measures with probe \"udp\" (TWAMP-Light), not {:?}",
+                            p.get_ref()
+                        ),
+                    );
+                }
+            }
+            let family = match &m.family {
+                None => Some(Family::V4),
+                Some(f) => match f.get_ref().trim() {
+                    "v4" => Some(Family::V4),
+                    "v6" => Some(Family::V6),
+                    other => {
+                        self.error(
+                            &f.span(),
+                            format!("a mesh's family is \"v4\" or \"v6\", not {other:?}"),
+                        );
+                        None
+                    }
+                },
+            };
+            let gname = m.group.get_ref().trim().to_string();
+            let vantages: Option<Vec<String>> = match groups.get(&gname) {
+                None => {
+                    self.error(
+                        &m.group.span(),
+                        format!("mesh {name:?}: there is no group {gname:?}"),
+                    );
+                    None
+                }
+                Some(None) => {
+                    self.error(
+                        &m.group.span(),
+                        format!(
+                            "mesh {name:?}: group {gname:?} has no vantages; \
+                             list the agents of the mesh in its vantages"
+                        ),
+                    );
+                    None
+                }
+                Some(Some(v)) => Some(v.iter().filter(|v| *v != own).cloned().collect()),
+            };
+            if let Some(v) = &vantages {
+                let everyone = v.iter().any(|v| v == ALL_VANTAGES);
+                let named = v.iter().filter(|v| *v != ALL_VANTAGES).count();
+                if named > MAX_MESH_AGENTS {
+                    self.error(
+                        &m.group.span(),
+                        format!(
+                            "mesh {name:?}: group {gname:?} names {named} agents, \
+                             at most {MAX_MESH_AGENTS} may form a mesh"
+                        ),
+                    );
+                } else if !everyone && named < 2 {
+                    self.warning(
+                        &m.group.span(),
+                        format!(
+                            "mesh {name:?}: group {gname:?} names fewer than two agents, \
+                             so the mesh has no pairs"
+                        ),
+                    );
+                }
+                if !agents_listen {
+                    self.warning(
+                        &m.name.span(),
+                        format!(
+                            "mesh {name:?}: listen_agents is not set, so no agent can measure it"
+                        ),
+                    );
+                }
+            }
+            // The pair settings are checked as a UDP reflector target's;
+            // the host stands in for each peer.
+            let target = RawTarget {
+                name: m.name.clone(),
+                parent: None,
+                host: Some(Spanned::new(m.name.span(), "mesh.invalid".to_string())),
+                probe: Some(Spanned::new(m.name.span(), "udp".to_string())),
+                url: None,
+                expect_status: None,
+                metric: None,
+                server: None,
+                query: None,
+                qtype: None,
+                port: None,
+                mode: None,
+                transport: None,
+                recursion: None,
+                expect_rcode: None,
+                expect_answers: None,
+                method: None,
+                body_regex: None,
+                tls_verify: None,
+                ca_file: None,
+                sni: None,
+                dscp: m.dscp.clone(),
+                step: None,
+                pings: None,
+                spread: None,
+                timeout: None,
+                size: m.size.clone(),
+                family: None,
+                alerts: None,
+                trace: None,
+                trace_interval: None,
+                max_ttl: None,
+                trace_step: None,
+                trace_hold: None,
+            };
+            let own_settings = Settings {
+                step: m.step.clone(),
+                pings: m.pings.clone(),
+                spread: m.spread.clone(),
+                timeout: m.timeout.clone(),
+                alerts: m.alerts.clone(),
+                ..Settings::default()
+            };
+            let t = self.target(&target, &gname, &own_settings.over(&parent), span.clone());
+            if self.error_count() > errors_before {
+                continue;
+            }
+            if let (Some(t), Some(family), Some(vantages)) = (t, family, vantages) {
+                out.push(MeshConfig {
+                    name,
+                    group: gname,
+                    vantages,
+                    family,
+                    schedule: t.schedule,
+                    probe: t.probe,
+                    alerts: t.alerts,
+                    line: t.line,
+                });
+            }
+        }
+        out
     }
 
     /// The `[[sla]]` tables (§21.5 F13).
@@ -5578,6 +5824,121 @@ vantages = ["hasselt"]
         let c = p.config.unwrap();
         assert!(c.targets.is_empty());
         assert_eq!(c.agent_targets.len(), 1);
+    }
+
+    #[test]
+    fn meshes_pair_the_agents_of_a_group() {
+        let src = r#"[server]
+data_dir = "/tmp/rl"
+vantage = "home"
+listen_ui = "off"
+listen_agents = "0.0.0.0:4443"
+[defaults]
+step = "60s"
+family = "both"
+trace = "continuous"
+[[group]]
+name = "sites"
+vantages = ["home", "genk", "gent", "hasselt"]
+[[mesh]]
+name = "wan"
+group = "sites"
+probe = "udp"
+pings = 10
+dscp = "ef"
+[[mesh]]
+name = "wan6"
+group = "sites"
+family = "v6"
+size = 200
+"#;
+        let p = parse(src);
+        // A group that only a mesh uses needs no targets.
+        assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+        let c = p.config.unwrap();
+        assert_eq!(c.meshes.len(), 2);
+        let m = &c.meshes[0];
+        assert_eq!((m.name.as_str(), m.group.as_str()), ("wan", "sites"));
+        // The server's own vantage is not an agent of the mesh.
+        assert_eq!(m.vantages, ["genk", "gent", "hasselt"]);
+        // [defaults] apply, but not their family.
+        assert_eq!(m.family, Family::V4);
+        assert_eq!(m.schedule.step, Duration::from_secs(60));
+        assert_eq!(m.schedule.pings, 10);
+        let ProbeConfig::Udp(u) = m.probe else {
+            panic!("{:?}", m.probe)
+        };
+        assert_eq!(
+            (u.mode, u.dscp, u.payload_size),
+            (UdpMode::Reflector, 46, 56)
+        );
+        let m = &c.meshes[1];
+        assert_eq!(m.family, Family::V6);
+        assert!(matches!(m.probe, ProbeConfig::Udp(u) if u.payload_size == 200 && u.dscp == 0));
+    }
+
+    #[test]
+    fn mesh_mistakes_are_reported() {
+        let head = "[server]\ndata_dir = \"/tmp/rl\"\nlisten_agents = \"0.0.0.0:4443\"\n\
+                    [[group]]\nname = \"sites\"\nvantages = [\"a\", \"b\"]\n\
+                    [[group]]\nname = \"local\"\n  [[group.target]]\n  name = \"t\"\n  host = \"h\"\n";
+        for (mesh, want) in [
+            ("name = \"m\"\ngroup = \"nope\"\n", "no group \"nope\""),
+            ("name = \"m\"\ngroup = \"local\"\n", "has no vantages"),
+            (
+                "name = \"m\"\ngroup = \"sites\"\nprobe = \"icmp\"\n",
+                "probe \"udp\"",
+            ),
+            (
+                "name = \"m\"\ngroup = \"sites\"\nfamily = \"both\"\n",
+                "\"v4\" or \"v6\"",
+            ),
+            (
+                "name = \"m\"\ngroup = \"sites\"\nsize = 20\n",
+                "size of a udp reflector",
+            ),
+            (
+                "name = \"m\"\ngroup = \"sites\"\ndscp = 99\n",
+                "dscp must be",
+            ),
+            (
+                "name = \"m\"\ngroup = \"sites\"\nport = 862\n",
+                "unknown field",
+            ),
+            ("name = \"m/x\"\ngroup = \"sites\"\n", "mesh name must be"),
+            (
+                "name = \"m\"\ngroup = \"sites\"\n[[mesh]]\nname = \"m\"\ngroup = \"sites\"\n",
+                "duplicate mesh name",
+            ),
+        ] {
+            let src = format!("{head}[[mesh]]\n{mesh}");
+            let errs = errors(&src);
+            assert!(errs.iter().any(|e| e.contains(want)), "{mesh}: {errs:?}");
+        }
+        // Too many agents.
+        let many: Vec<String> = (0..=MAX_MESH_AGENTS).map(|i| format!("\"a{i}\"")).collect();
+        let src = format!(
+            "[server]\ndata_dir = \"/tmp/rl\"\nlisten_agents = \"0.0.0.0:4443\"\n\
+             [[group]]\nname = \"big\"\nvantages = [{}]\n[[mesh]]\nname = \"m\"\ngroup = \"big\"\n",
+            many.join(", ")
+        );
+        assert!(errors(&src).iter().any(|e| e.contains("at most 50")));
+        // One agent, or no listen_agents: warnings only.
+        let src = "[server]\ndata_dir = \"/tmp/rl\"\n[[group]]\nname = \"g\"\nvantages = [\"a\"]\n\
+                   [[mesh]]\nname = \"m\"\ngroup = \"g\"\n";
+        let p = parse(src);
+        assert!(p.config.is_some(), "{:?}", p.diagnostics);
+        let warnings: Vec<String> = p.diagnostics.iter().map(|d| d.to_string()).collect();
+        assert!(
+            warnings.iter().any(|w| w.contains("fewer than two")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("listen_agents is not set")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

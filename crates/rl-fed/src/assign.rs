@@ -2,6 +2,7 @@
 //! come back (G7); also the paths it traces and their sweeps (§21.9 P10).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rl_core::config::{Family, ProbeConfig, Schedule, TraceConfig};
 use rl_store::{ErrorCounts, StoredRound, TraceHop, TraceRecord};
@@ -130,10 +131,27 @@ pub fn snapshot_with(
     }
 }
 
-/// Every agent's snapshot, fixed while the server runs.
+/// One ordered pair of a mesh (§9.4): `agent` measures `peer`'s
+/// reflector. The spec's host and UDP port are filled in from the
+/// [`crate::mesh::Book`] whenever a snapshot is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshPair {
+    pub series_id: u64,
+    pub agent: String,
+    pub peer: String,
+    /// The series' target name, `mesh:<mesh>/<peer>`.
+    pub target: String,
+    pub spec: Spec,
+}
+
+/// Every agent's snapshot: fixed while the server runs, except for mesh
+/// pairs, which follow where their peers are.
 #[derive(Debug, Clone, Default)]
 pub struct Assignments {
     by_agent: HashMap<String, (pb::ConfigSnapshot, HashSet<u64>)>,
+    /// Mesh pairs by the agent that measures them.
+    mesh: HashMap<String, Vec<MeshPair>>,
+    book: Arc<crate::mesh::Book>,
 }
 
 impl Assignments {
@@ -161,11 +179,61 @@ impl Assignments {
             .insert(agent.to_string(), (snapshot_with(assignments, traces), ids));
     }
 
+    /// Mesh pairs (§9.4). Their series belong to the agent that measures
+    /// them from now on, whether or not the peer can be measured yet.
+    pub fn add_mesh(&mut self, pairs: Vec<MeshPair>) {
+        for p in pairs {
+            self.by_agent
+                .entry(p.agent.clone())
+                .or_insert_with(|| (snapshot(Vec::new()), HashSet::new()))
+                .1
+                .insert(p.series_id);
+            self.mesh.entry(p.agent.clone()).or_default().push(p);
+        }
+    }
+
+    /// Where mesh peers are.
+    pub fn book(&self) -> &Arc<crate::mesh::Book> {
+        &self.book
+    }
+
+    /// Whether `agent` measures a mesh peer.
+    pub fn has_mesh(&self, agent: &str) -> bool {
+        self.mesh.contains_key(agent)
+    }
+
+    /// The agent's snapshot, its mesh pairs as the [`crate::mesh::Book`]
+    /// places their peers now, and the pairs it cannot measure yet with
+    /// why. An agent with nothing to do gets an empty snapshot.
+    pub fn snapshot_meshed(&self, agent: &str) -> (pb::ConfigSnapshot, Vec<(u64, String)>) {
+        let fixed = self
+            .by_agent
+            .get(agent)
+            .map_or_else(|| snapshot(Vec::new()), |(s, _)| s.clone());
+        let Some(pairs) = self.mesh.get(agent) else {
+            return (fixed, Vec::new());
+        };
+        let mut assignments = fixed.assignments;
+        let mut refused = Vec::new();
+        for p in pairs {
+            match self.book.place(&p.peer, p.spec.family) {
+                Ok(place) => {
+                    let mut spec = p.spec.clone();
+                    spec.host = place.host;
+                    if let ProbeConfig::Udp(u) = &mut spec.probe {
+                        u.port = place.port;
+                    }
+                    assignments.push(assignment(p.series_id, &p.target, &spec));
+                }
+                Err(why) => refused.push((p.series_id, why)),
+            }
+        }
+        (snapshot_with(assignments, fixed.traces), refused)
+    }
+
     /// The agent's snapshot; an empty one for an agent with nothing to do.
     pub fn snapshot(&self, agent: &str) -> pb::ConfigSnapshot {
-        self.by_agent
-            .get(agent)
-            .map_or_else(|| snapshot(Vec::new()), |(s, _)| s.clone())
+        self.snapshot_meshed(agent).0
     }
 
     /// The agent's snapshot without what it says it cannot measure, and
@@ -176,8 +244,7 @@ impl Assignments {
         agent: &str,
         capabilities: &[String],
     ) -> (pb::ConfigSnapshot, Vec<(u64, String)>) {
-        let full = self.snapshot(agent);
-        let mut refused = Vec::new();
+        let (full, mut refused) = self.snapshot_meshed(agent);
         // Traces need an agent that says it runs them.
         let traces = full
             .traces

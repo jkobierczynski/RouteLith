@@ -185,6 +185,15 @@ pub(crate) async fn serve(path: &Path, signal: impl std::future::Future<Output =
         },
     };
     let capabilities = capabilities();
+    // Where mesh peers (§9.4) reach the reflector: told to the server.
+    let reflector_info = cfg.reflector.as_ref().map(|r| rl_fed::pb::ReflectorInfo {
+        port: u32::from(
+            r.listen
+                .first()
+                .map_or(config::REFLECTOR_PORT, |a| a.port()),
+        ),
+        advertise: cfg.advertise.clone().unwrap_or_default(),
+    });
     eprintln!(
         "routelith agent: {} connecting to {}; can measure {}",
         id.name,
@@ -219,7 +228,9 @@ pub(crate) async fn serve(path: &Path, signal: impl std::future::Future<Output =
     loop {
         let started = Instant::now();
         let attempt = async {
-            match client::connect(&cfg.server, &id, VERSION, outbox.intro(&capabilities)).await {
+            let mut intro = outbox.intro(&capabilities);
+            intro.reflector = reflector_info.clone();
+            match client::connect(&cfg.server, &id, VERSION, intro).await {
                 Ok(s) => {
                     eprintln!(
                         "routelith agent: connected to {} as {} (server version {})",
@@ -312,6 +323,7 @@ impl Outbox {
             spool_id: s.id(),
             acked_seq: s.acked(),
             capabilities: capabilities.to_vec(),
+            reflector: None,
         }
     }
 

@@ -348,6 +348,7 @@ pub fn build(
                 | EventKind::AgentRoundsLost
                 | EventKind::ReflectorOverloaded
                 | EventKind::ReflectorOk
+                | EventKind::MeshPeerMoved
                 | EventKind::Unknown => false,
             };
             if keep {

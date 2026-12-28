@@ -79,7 +79,15 @@ pub(crate) async fn serve(
             return ExitCode::from(2);
         }
     };
-    let plans = series_plans(&cfg, &agent_names);
+    // Mesh pairs (§9.4) come after the agents' own series.
+    let mut plans = series_plans(&cfg, &agent_names);
+    let mesh_agents = match mesh_plans(&cfg, &mut plans) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("routelith server: {e}");
+            return ExitCode::from(2);
+        }
+    };
     if plans.is_empty() {
         eprintln!("routelith server: no targets to measure");
         return ExitCode::from(1);
@@ -514,6 +522,7 @@ pub(crate) async fn serve(
                     .as_ref()
                     .map(|l| -> Arc<dyn rl_web::agents::AgentAdmin> {
                         Arc::new(AgentsApi {
+                            control: l.control.clone(),
                             board: l.board.clone(),
                             registry: rl_fed::registry::Registry::new(&cfg.server.data_dir),
                             ca_sha256: l.ca_sha256,
@@ -755,6 +764,14 @@ pub(crate) async fn serve(
         },
         cfg.server.data_dir.display()
     );
+    for (mesh, members) in &mesh_agents {
+        eprintln!(
+            "routelith server: mesh {mesh}: {} agents, {} pairs: {}",
+            members.len(),
+            members.len() * members.len().saturating_sub(1),
+            members.join(", ")
+        );
+    }
     if agents.is_some() && !agent_names.is_empty() {
         let agent_traced = traces
             .iter()
@@ -930,6 +947,9 @@ struct SeriesPlan {
     probe: ProbeConfig,
     /// Alert rules that apply.
     alerts: Vec<String>,
+    /// A mesh pair (§9.4): the mesh and the peer measured. `host` is the
+    /// peer's name until the peer says where it is.
+    mesh: Option<(String, String)>,
 }
 
 /// One probe instance per distinct probe configuration, all sharing the
@@ -977,6 +997,7 @@ fn series_plans(cfg: &Config, agents: &[String]) -> Vec<SeriesPlan> {
                 schedule: t.schedule,
                 probe: t.probe.clone(),
                 alerts: t.alerts.clone(),
+                mesh: None,
             });
         }
     };
@@ -993,6 +1014,71 @@ fn series_plans(cfg: &Config, agents: &[String]) -> Vec<SeriesPlan> {
         }
     }
     out
+}
+
+/// Every ordered pair of each mesh's agents (§9.4), added to `plans`.
+/// Returns each mesh's agents, for the log.
+fn mesh_plans(
+    cfg: &Config,
+    plans: &mut Vec<SeriesPlan>,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    if cfg.server.listen_agents.is_none() || cfg.meshes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let own = &cfg.server.vantage;
+    let mut enrolled: Option<Vec<String>> = None;
+    let mut out = Vec::new();
+    for m in &cfg.meshes {
+        let mut members: std::collections::BTreeSet<String> = m
+            .vantages
+            .iter()
+            .filter(|v| *v != own && *v != config::ALL_VANTAGES)
+            .cloned()
+            .collect();
+        if m.vantages.iter().any(|v| v == config::ALL_VANTAGES) {
+            if enrolled.is_none() {
+                let list = rl_fed::registry::Registry::new(&cfg.server.data_dir)
+                    .list()
+                    .map_err(|e| e.to_string())?;
+                enrolled = Some(
+                    list.into_iter()
+                        .filter(|a| a.revoked_ms.is_none() && &a.name != own)
+                        .map(|a| a.name)
+                        .collect(),
+                );
+            }
+            members.extend(enrolled.iter().flatten().cloned());
+        }
+        let mut members: Vec<String> = members.into_iter().collect();
+        if members.len() > config::MAX_MESH_AGENTS {
+            eprintln!(
+                "routelith server: warning: mesh {}: {} agents, at most {} form a mesh; \
+                 leaving out {}",
+                m.name,
+                members.len(),
+                config::MAX_MESH_AGENTS,
+                members[config::MAX_MESH_AGENTS..].join(", ")
+            );
+            members.truncate(config::MAX_MESH_AGENTS);
+        }
+        for a in &members {
+            for peer in members.iter().filter(|p| *p != a) {
+                plans.push(SeriesPlan {
+                    vantage: a.clone(),
+                    target: rl_fed::mesh::target_name(&m.name, peer),
+                    host: peer.clone(),
+                    family: m.family,
+                    group: m.group.clone(),
+                    schedule: m.schedule,
+                    probe: m.probe.clone(),
+                    alerts: m.alerts.clone(),
+                    mesh: Some((m.name.clone(), peer.clone())),
+                });
+            }
+        }
+        out.push((m.name.clone(), members));
+    }
+    Ok(out)
 }
 
 /// The agents that measure something: those named in `vantages`, and with
@@ -1035,6 +1121,7 @@ fn assignments(
     mut traces: HashMap<String, Vec<rl_fed::pb::TraceAssignment>>,
 ) -> rl_fed::assign::Assignments {
     let mut by_agent: HashMap<&str, Vec<rl_fed::pb::Assignment>> = HashMap::new();
+    let mut pairs = Vec::new();
     for (p, &id) in plans.iter().zip(ids) {
         let spec = rl_fed::assign::Spec {
             host: p.host.clone(),
@@ -1042,6 +1129,16 @@ fn assignments(
             schedule: p.schedule,
             probe: p.probe.clone(),
         };
+        if let Some((_, peer)) = &p.mesh {
+            pairs.push(rl_fed::assign::MeshPair {
+                series_id: id,
+                agent: p.vantage.clone(),
+                peer: peer.clone(),
+                target: p.target.clone(),
+                spec,
+            });
+            continue;
+        }
         by_agent
             .entry(&p.vantage)
             .or_default()
@@ -1056,6 +1153,7 @@ fn assignments(
     for (agent, t) in traces {
         out.insert_with_traces(&agent, Vec::new(), t);
     }
+    out.add_mesh(pairs);
     out
 }
 
@@ -1252,6 +1350,7 @@ fn trace_info(t: &TracePlan, ids: &[u64]) -> rl_web::TraceInfo {
                 step_ms: ms(t.cfg.step),
                 pings: u16::try_from(t.cfg.sweeps_per_step()).unwrap_or(u16::MAX),
                 one_way: Vec::new(),
+                mesh: None,
             })
             .collect(),
     }
@@ -1270,10 +1369,15 @@ fn agent_event(e: &rl_fed::server::AgentEvent, now_ms: i64) -> Option<rl_store::
         A::ClockOk { offset_ms, .. } => (K::AgentClockOk, now_ms, Some(offset_ms.round())),
         #[allow(clippy::cast_precision_loss)]
         A::RoundsLost { rounds, .. } => (K::AgentRoundsLost, now_ms, Some(*rounds as f64)),
+        A::MeshMoved { .. } => (K::MeshPeerMoved, now_ms, None),
         _ => return None,
     };
     let mut ev = rl_store::Event::new(t, kind, e.agent()?, e.to_string());
     ev.value = value;
+    if let A::MeshMoved { from, to, .. } = e {
+        ev.from = Some(from.clone()).filter(|f| !f.is_empty());
+        ev.to = Some(to.clone());
+    }
     Some(ev)
 }
 
@@ -1341,6 +1445,8 @@ fn spawn_health_writer(
 /// seen since the start, with what the server knows of it now; and
 /// enrollment and revocation for admins.
 struct AgentsApi {
+    /// Tells mesh peers of a revoked agent at once (§9.4).
+    control: rl_fed::server::AgentControl,
     board: Arc<rl_fed::status::Board>,
     registry: rl_fed::registry::Registry,
     ca_sha256: [u8; 32],
@@ -1439,6 +1545,7 @@ impl rl_web::agents::AgentAdmin for AgentsApi {
         match self.registry.revoke(name, now_ms()) {
             Ok(true) => {
                 eprintln!("routelith server: agent {name} was revoked in the web UI");
+                self.control.revoked(name);
                 Ok(())
             }
             Ok(false) => Err((
@@ -1820,6 +1927,7 @@ fn series_infos(
                 step_ms,
                 pings: p.schedule.pings,
                 one_way: Vec::new(),
+                mesh: None,
             };
             let one_way = one_way.get(&id).map_or_else(Vec::new, |o| {
                 vec![
@@ -1844,6 +1952,7 @@ fn series_infos(
                 step_ms,
                 pings: p.schedule.pings,
                 one_way,
+                mesh: p.mesh.clone(),
             }
         })
         .collect()

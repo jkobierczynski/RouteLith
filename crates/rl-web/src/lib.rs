@@ -68,6 +68,8 @@ pub struct SeriesInfo {
     /// A UDP reflector target's one-way delay series (§21.11 H6):
     /// `#fwd`, then `#rev`. Empty for other targets.
     pub one_way: Vec<SeriesInfo>,
+    /// A mesh pair (§9.4): the mesh and the peer measured.
+    pub mesh: Option<(String, String)>,
 }
 
 /// The newest round of a series, kept in memory for `/metrics`.

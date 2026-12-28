@@ -12,6 +12,7 @@ pub mod assign;
 pub mod ca;
 pub mod client;
 mod files;
+pub mod mesh;
 pub mod pb;
 pub mod registry;
 pub mod seen;

@@ -138,6 +138,7 @@ async fn agent(
         spool_id: ((rl_fed::now_us() as u64) ^ (i << 48)) | 1,
         acked_seq: 0,
         capabilities: vec![],
+        reflector: None,
     };
     let mut s = client::connect(server, &id, VERSION, intro)
         .await

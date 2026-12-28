@@ -127,6 +127,7 @@ fn summary(cfg: &Config, warnings: usize) -> String {
         cfg.server.max_pps,
         cfg.server.vantage,
         agents_note(cfg)
+            + &mesh_note(cfg)
             + &match warnings {
                 0 => String::new(),
                 1 => ", 1 warning".to_string(),
@@ -136,6 +137,25 @@ fn summary(cfg: &Config, warnings: usize) -> String {
 }
 
 /// Targets measured by agents, by vantage name (`*`: every agent).
+/// The meshes (§9.4) and their pairs; `"*"` counts as unknown.
+fn mesh_note(cfg: &Config) -> String {
+    cfg.meshes
+        .iter()
+        .map(|m| {
+            if m.vantages.iter().any(|v| v == config::ALL_VANTAGES) {
+                format!("; mesh {} (every enrolled agent)", m.name)
+            } else {
+                let n = m.vantages.len();
+                format!(
+                    "; mesh {} ({n} agents, {} pairs)",
+                    m.name,
+                    n * n.saturating_sub(1)
+                )
+            }
+        })
+        .collect()
+}
+
 fn agents_note(cfg: &Config) -> String {
     if cfg.agent_targets.is_empty() {
         return String::new();
