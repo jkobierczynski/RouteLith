@@ -880,45 +880,6 @@ pub fn enrich_from_db(report: &mut PathReport, db: &AsnDb) {
     report.enrich(&info);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn addresses_are_replaced_only_where_they_stand_alone() {
-        let swap = |a: IpAddr| match a.to_string().as_str() {
-            "10.0.0.1" => Some("P1".to_string()),
-            "fd00::1" => Some("X".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            replace_addrs("hop 1: 10.0.0.1 -> 10.0.0.10; 10.0.0.1|8.8.8.8", swap),
-            "hop 1: P1 -> 10.0.0.10; P1|8.8.8.8"
-        );
-        assert_eq!(
-            replace_addrs("fd00::1a or fd00::1.", swap),
-            "fd00::1a or X."
-        );
-        assert_eq!(
-            replace_addrs("AS13335 at 12:30:00", swap),
-            "AS13335 at 12:30:00"
-        );
-    }
-
-    #[test]
-    fn labels_stay_apart_per_hop() {
-        let mut h = HashMap::new();
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        label_hidden(&mut h, 1, ip("192.168.1.1"));
-        label_hidden(&mut h, 1, ip("192.168.1.2"));
-        label_hidden(&mut h, 1, ip("192.168.1.1"));
-        label_hidden(&mut h, 2, ip("10.0.0.1"));
-        assert_eq!(h[&ip("192.168.1.1")], "private hop 1");
-        assert_eq!(h[&ip("192.168.1.2")], "private hop 1.2");
-        assert_eq!(h[&ip("10.0.0.1")], "private hop 2");
-    }
-}
-
 // ---------- HTTP ----------
 
 /// The window when none is given.
@@ -1071,5 +1032,44 @@ pub(crate) async fn handler(
             .into_response(),
         Ok(Err(e)) => crate::error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => crate::error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_replaced_only_where_they_stand_alone() {
+        let swap = |a: IpAddr| match a.to_string().as_str() {
+            "10.0.0.1" => Some("P1".to_string()),
+            "fd00::1" => Some("X".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            replace_addrs("hop 1: 10.0.0.1 -> 10.0.0.10; 10.0.0.1|8.8.8.8", swap),
+            "hop 1: P1 -> 10.0.0.10; P1|8.8.8.8"
+        );
+        assert_eq!(
+            replace_addrs("fd00::1a or fd00::1.", swap),
+            "fd00::1a or X."
+        );
+        assert_eq!(
+            replace_addrs("AS13335 at 12:30:00", swap),
+            "AS13335 at 12:30:00"
+        );
+    }
+
+    #[test]
+    fn labels_stay_apart_per_hop() {
+        let mut h = HashMap::new();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        label_hidden(&mut h, 1, ip("192.168.1.1"));
+        label_hidden(&mut h, 1, ip("192.168.1.2"));
+        label_hidden(&mut h, 1, ip("192.168.1.1"));
+        label_hidden(&mut h, 2, ip("10.0.0.1"));
+        assert_eq!(h[&ip("192.168.1.1")], "private hop 1");
+        assert_eq!(h[&ip("192.168.1.2")], "private hop 1.2");
+        assert_eq!(h[&ip("10.0.0.1")], "private hop 2");
     }
 }

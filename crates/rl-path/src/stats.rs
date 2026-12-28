@@ -188,7 +188,7 @@ impl TraceStats {
                     .collect();
                 responders.sort_by(|x, y| y.replies.cmp(&x.replies).then(x.addr.cmp(&y.addr)));
                 let n = a.received as f64;
-                let mean = (a.received > 0).then(|| a.sum / n);
+                let mean = (a.received > 0).then_some(a.sum / n);
                 let stddev = mean.map(|m| (a.sum_sq / n - m * m).max(0.0).sqrt());
                 let mut sorted = a.rtts.clone();
                 sorted.sort_unstable();
@@ -219,7 +219,7 @@ impl TraceStats {
                     p10_us: percentile(&sorted, 10),
                     p90_us: percentile(&sorted, 90),
                     stddev_us: stddev,
-                    jitter_us: (a.jitter_n > 0).then(|| a.jitter_sum / a.jitter_n as f64),
+                    jitter_us: (a.jitter_n > 0).then_some(a.jitter_sum / a.jitter_n as f64),
                 }
             })
             .collect()
